@@ -8,6 +8,11 @@ class HydrophoneAudioEngine {
   private ambientFilter: BiquadFilterNode | null = null;
   private subOsc: OscillatorNode | null = null;
   private subGain: GainNode | null = null;
+  private thrashFilter: BiquadFilterNode | null = null;
+  private thrashGain: GainNode | null = null;
+  private bubbleOsc: OscillatorNode | null = null;
+  private bubbleGain: GainNode | null = null;
+  private currentThrash = 0;
   private running = false;
 
   public start(): void {
@@ -59,6 +64,30 @@ class HydrophoneAudioEngine {
     this.ambientFilter.connect(this.masterGain);
     noiseSrc.start();
 
+    // Cursor water-thrash hydrophone swirl path (responds dynamically to cursor whip/thrash)
+    this.thrashFilter = this.ctx.createBiquadFilter();
+    this.thrashFilter.type = 'bandpass';
+    this.thrashFilter.Q.value = 1.8;
+    this.thrashFilter.frequency.value = 220;
+
+    this.thrashGain = this.ctx.createGain();
+    this.thrashGain.gain.value = 0.00001;
+
+    noiseSrc.connect(this.thrashFilter);
+    this.thrashFilter.connect(this.thrashGain);
+    this.thrashGain.connect(this.masterGain);
+
+    // Subtle resonant aquatic bubble undertone
+    this.bubbleOsc = this.ctx.createOscillator();
+    this.bubbleOsc.type = 'triangle';
+    this.bubbleOsc.frequency.value = 74;
+    this.bubbleGain = this.ctx.createGain();
+    this.bubbleGain.gain.value = 0.00001;
+
+    this.bubbleOsc.connect(this.bubbleGain);
+    this.bubbleGain.connect(this.masterGain);
+    this.bubbleOsc.start();
+
     // Deep abyssal sub-bass drone
     this.subOsc = this.ctx.createOscillator();
     this.subOsc.type = 'sine';
@@ -91,7 +120,30 @@ class HydrophoneAudioEngine {
     this.ambientFilter = null;
     this.subOsc = null;
     this.subGain = null;
+    this.thrashFilter = null;
+    this.thrashGain = null;
+    this.bubbleOsc = null;
+    this.bubbleGain = null;
+    this.currentThrash = 0;
     this.running = false;
+  }
+
+  public updateCursorThrash(thrashNorm: number, dt: number): void {
+    if (!this.running || !this.ctx || !this.thrashGain || !this.thrashFilter || !this.bubbleGain || !this.bubbleOsc) return;
+    const now = this.ctx.currentTime;
+    const clamped = Math.max(0, Math.min(1, thrashNorm));
+    // Fast attack (dt * 18), natural hydrodynamic decay (dt * 5.5)
+    const k = clamped > this.currentThrash ? 18.0 : 5.5;
+    this.currentThrash += (clamped - this.currentThrash) * Math.min(1, dt * k);
+
+    const amp = this.currentThrash;
+    const targetGain = amp > 0.012 ? amp * 0.28 : 0.00001;
+    this.thrashGain.gain.setTargetAtTime(targetGain, now, 0.035);
+    this.thrashFilter.frequency.setTargetAtTime(200 + amp * 560, now, 0.045);
+
+    const bubbleTargetGain = amp > 0.04 ? amp * 0.052 : 0.00001;
+    this.bubbleGain.gain.setTargetAtTime(bubbleTargetGain, now, 0.05);
+    this.bubbleOsc.frequency.setTargetAtTime(68 + amp * 64 + Math.sin(now * 15.0) * 14.0, now, 0.035);
   }
 
   public updateDepth(depthMeters: number): void {

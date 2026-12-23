@@ -10,6 +10,7 @@ import { depthToWorldY, getOceanPhysics } from '../data/descent';
 import { FILM_STOPS } from '../data/stops';
 import {
   createChallengerFinale,
+  createCursorBubbleWake,
   createDeepBioluminescence,
   createDeepFogLayers,
   createDistantSilhouettes,
@@ -178,6 +179,9 @@ export function DiveScene() {
     const finaleField = createChallengerFinale(textures);
     scene.add(finaleField.group);
 
+    const cursorBubbleWake = createCursorBubbleWake(uniforms);
+    scene.add(cursorBubbleWake.group);
+
     // Post-processing stack (skipped on software WebGL or low tier for guaranteed responsiveness)
     const usePost = !isSoftwareGl && resolvedQuality !== 'low';
     const composer = usePost ? new EffectComposer(renderer) : null;
@@ -329,6 +333,11 @@ export function DiveScene() {
     const _reticlePos = new THREE.Vector3();
 
     let smoothedY = 2.8;
+    let smoothedPx = 0;
+    let smoothedPy = 0;
+    let smoothedThrash = 0;
+    const _lastPointerNDC = new THREE.Vector2();
+    const _fluidCursorVel = new THREE.Vector2();
     let prevDepth = 0;
     let frameId = 0;
     let disposed = false;
@@ -454,23 +463,48 @@ export function DiveScene() {
         ? (fDir === 1 ? -0.21 : 0.19) * arcEnv
         : 0;
 
-      // Gentle documentary handheld sway + mouse parallax + hydrothermal vent rumble shake (~2550m)
+      // Gentle documentary handheld sway + viscous fluid drag + vent rumble shake (~2550m)
       const swayAmp = flying ? 0.1 : 0.24;
       const ventProximity = Math.max(0, 1 - Math.abs(depth - 2550) / 170);
       const shakeAmp = ventProximity * 0.14;
-      const px = pointerActive ? pointerNDC.x : 0;
-      const py = pointerActive ? pointerNDC.y : 0;
+
+      const curPx = pointerActive ? pointerNDC.x : 0;
+      const curPy = pointerActive ? pointerNDC.y : 0;
+      const rawDx = (curPx - _lastPointerNDC.x) / Math.max(dt, 0.001);
+      const rawDy = (curPy - _lastPointerNDC.y) / Math.max(dt, 0.001);
+      _lastPointerNDC.set(curPx, curPy);
+
+      const pointerSpeed = pointerActive ? Math.hypot(rawDx, rawDy) : 0;
+      _fluidCursorVel.x = THREE.MathUtils.damp(_fluidCursorVel.x, rawDx * 0.034, 12.0, dt);
+      _fluidCursorVel.y = THREE.MathUtils.damp(_fluidCursorVel.y, rawDy * 0.034, 12.0, dt);
+
+      // Thrash intensity scales smoothly when whipping the cursor through water (0..1)
+      const rawThrash = Math.min(1.0, pointerSpeed * 0.28);
+      smoothedThrash = THREE.MathUtils.damp(
+        smoothedThrash,
+        rawThrash,
+        rawThrash > smoothedThrash ? 16.0 : 4.5,
+        dt
+      );
+
+      // Viscous camera lag: damp camera parallax smoothly so the viewport feels immersed in water
+      // rather than rigidly snapping to the mouse like a flat screen
+      smoothedPx = THREE.MathUtils.damp(smoothedPx, curPx, 3.8, dt);
+      smoothedPy = THREE.MathUtils.damp(smoothedPy, curPy, 3.8, dt);
 
       camera.position.x =
-        curveX + Math.sin(elapsed * 0.31) * swayAmp + px * (flying ? 0.28 : 0.65) + (Math.random() - 0.5) * shakeAmp;
+        curveX +
+        Math.sin(elapsed * 0.31) * swayAmp +
+        smoothedPx * (flying ? 0.2 : 0.38) +
+        (Math.random() - 0.5) * shakeAmp;
       camera.position.y =
         smoothedY +
         Math.cos(elapsed * 0.43) * (swayAmp * 0.65) +
-        py * (flying ? 0.2 : 0.42) +
+        smoothedPy * (flying ? 0.14 : 0.24) +
         (Math.random() - 0.5) * shakeAmp;
       camera.position.z = curveZ + Math.sin(elapsed * 0.21) * (swayAmp * 0.5);
 
-      // Subtle camera pitch & bank + flight curve steering + FOV speed sensation
+      // Subtle, gentle camera pitch & bank (softened so fluid displacement leads the experience)
       const basePitch =
         depth < 1 && !state.diveStarted
           ? -0.14
@@ -478,8 +512,8 @@ export function DiveScene() {
             ? -0.35
             : -0.06 + Math.sin(elapsed * 0.25) * 0.025;
       camera.rotation.set(
-        basePitch + curvePitch + py * 0.045,
-        Math.sin(elapsed * 0.18) * 0.04 - px * 0.055 + curveYaw,
+        basePitch + curvePitch + smoothedPy * 0.026,
+        Math.sin(elapsed * 0.18) * 0.04 - smoothedPx * 0.034 + curveYaw,
         Math.sin(elapsed * 0.27) * 0.02 + curveBank,
         'YXZ'
       );
@@ -491,9 +525,10 @@ export function DiveScene() {
         camera.updateProjectionMatrix();
       }
 
-      // Update audio engine frequency response
+      // Update audio engine frequency response and fluid water thrash
       if (state.audioEnabled) {
         audioEngine.updateDepth(depth);
+        audioEngine.updateCursorThrash(smoothedThrash, dt);
       }
 
       // Update environment & creatures
@@ -567,6 +602,16 @@ export function DiveScene() {
         });
       }
 
+      cursorBubbleWake.update(
+        elapsed,
+        dt,
+        camera,
+        depth,
+        pointerNDC,
+        pointerSpeed,
+        pointerActive
+      );
+
       // Project cursor onto Challenger Deep floor for finale bioluminescent ripples
       _rayDir.set(pointerNDC.x, pointerNDC.y, 0.5).unproject(camera).sub(camera.position).normalize();
       const floorY = depthToWorldY(10935) - 4;
@@ -574,11 +619,17 @@ export function DiveScene() {
       _cursorWorld.copy(camera.position).addScaledVector(_rayDir, Math.max(4, Math.min(35, tPlane)));
       finaleField.update(elapsed, depth, _cursorWorld, pointerActive);
 
-      // Post-processing lens updates
+      // Post-processing lens & fluid wake updates
       if (lensPass) {
         lensPass.uniforms.uTime.value = elapsed;
         lensPass.uniforms.uAscentBlur.value = state.ascending ? 1.0 : 0.0;
         lensPass.uniforms.uChromatic.value = 0.0018 + ventProximity * 0.003;
+        const uvX = pointerActive ? pointerNDC.x * 0.5 + 0.5 : 0.5;
+        const uvY = pointerActive ? pointerNDC.y * 0.5 + 0.5 : 0.5;
+        lensPass.uniforms.uCursorUV.value.set(uvX, uvY);
+        lensPass.uniforms.uCursorVel.value.copy(_fluidCursorVel);
+        lensPass.uniforms.uCursorThrash.value = smoothedThrash;
+        lensPass.uniforms.uAspect.value = camera.aspect;
       }
 
       if (composer && !isSoftwareGl) {
@@ -635,6 +686,7 @@ export function DiveScene() {
       deepBio.dispose();
       flightTransits.dispose();
       headlamp.dispose();
+      cursorBubbleWake.dispose();
       finaleField.dispose();
       oceanZones.dispose();
       textures.dispose();

@@ -195,6 +195,10 @@ export const UnderwaterLensShader = {
     uVignette: { value: 0.56 },
     uAscentBlur: { value: 0.0 },
     uLensDirtStrength: { value: 0.24 },
+    uCursorUV: { value: new THREE.Vector2(0.5, 0.5) },
+    uCursorVel: { value: new THREE.Vector2(0, 0) },
+    uCursorThrash: { value: 0.0 },
+    uAspect: { value: 1.0 },
   },
   vertexShader: `
     varying vec2 vUv;
@@ -212,6 +216,10 @@ export const UnderwaterLensShader = {
     uniform float uVignette;
     uniform float uAscentBlur;
     uniform float uLensDirtStrength;
+    uniform vec2 uCursorUV;
+    uniform vec2 uCursorVel;
+    uniform float uCursorThrash;
+    uniform float uAspect;
     varying vec2 vUv;
 
     float hash12(vec2 p) {
@@ -223,11 +231,38 @@ export const UnderwaterLensShader = {
     void main() {
       vec2 centered = vUv - 0.5;
       float r2 = dot(centered, centered);
-      // Subtle underwater housing dome barrel distortion
-      vec2 distortedUv = 0.5 + centered * (1.0 + 0.035 * r2);
 
-      // Chromatic aberration stronger near housing edge
-      vec2 caOffset = centered * uChromatic * (0.6 + 2.2 * r2);
+      // 1. Subtle, gentle housing dome geometry (reduced from heavy screen warp)
+      vec2 baseUv = 0.5 + centered * (1.0 + 0.015 * r2);
+
+      // 2. Dynamic hydrodynamic water displacement & fluid wake
+      vec2 toCursor = vUv - uCursorUV;
+      toCursor.x *= uAspect;
+      float cDist = length(toCursor);
+
+      // Viscous fluid wake envelope (smooth Hermite falloff)
+      float wakeEnv = smoothstep(0.34, 0.0, cDist);
+
+      // Drag displacement: water pushed along cursor motion vector
+      vec2 dragDisp = -uCursorVel * wakeEnv * 0.38;
+
+      // Hydrodynamic eddy vortex / curl shedding in the wake of the cursor
+      vec2 perpDir = vec2(-toCursor.y, toCursor.x) / max(cDist, 0.001);
+      float swirlWave = sin(cDist * 26.0 - uTime * 6.5) * exp(-cDist * 7.5);
+      vec2 vortexDisp = perpDir * swirlWave * 0.022;
+
+      // Soft circular pressure wavelets that ripple outward when moving/thrashing
+      vec2 radialDir = toCursor / max(cDist, 0.001);
+      float rippleWave = sin(cDist * 34.0 - uTime * 9.0) * 0.009 * wakeEnv;
+      vec2 rippleDisp = radialDir * rippleWave;
+
+      vec2 fluidOffset = (dragDisp + vortexDisp + rippleDisp) * uCursorThrash;
+      fluidOffset.x /= uAspect;
+
+      vec2 distortedUv = baseUv + fluidOffset;
+
+      // Chromatic aberration: edge housing dispersion + fluid refraction shear
+      vec2 caOffset = centered * uChromatic * (0.5 + 2.0 * r2) + fluidOffset * 0.32;
 
       vec3 col;
       if (uAscentBlur > 0.01) {

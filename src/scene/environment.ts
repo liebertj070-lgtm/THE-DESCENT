@@ -1566,3 +1566,200 @@ export function createFlightTransits(uniforms: OceanUniforms): FlightTransitsHan
     },
   };
 }
+
+export interface CursorBubbleWakeHandle {
+  group: THREE.Group;
+  update: (
+    time: number,
+    dt: number,
+    camera: THREE.PerspectiveCamera,
+    depth: number,
+    pointerNDC: THREE.Vector2,
+    pointerSpeed: number,
+    pointerActive: boolean
+  ) => void;
+  dispose: () => void;
+}
+
+export function createCursorBubbleWake(
+  uniforms: OceanUniforms
+): CursorBubbleWakeHandle {
+  const group = new THREE.Group();
+  const count = 160;
+
+  const geo = new THREE.BufferGeometry();
+  const positions = new Float32Array(count * 3);
+  const velocities = new Float32Array(count * 3);
+  // aData: [life (0..maxLife), maxLife, baseSize, seed]
+  const aData = new Float32Array(count * 4);
+
+  // Initialize all particles as inactive below camera view
+  for (let i = 0; i < count; i++) {
+    positions[i * 3] = 0;
+    positions[i * 3 + 1] = -9999;
+    positions[i * 3 + 2] = 0;
+    aData[i * 4] = 0;
+    aData[i * 4 + 1] = 1.0;
+    aData[i * 4 + 2] = 1.0;
+    aData[i * 4 + 3] = Math.random();
+  }
+
+  const posAttr = new THREE.BufferAttribute(positions, 3);
+  const dataAttr = new THREE.BufferAttribute(aData, 4);
+  geo.setAttribute('position', posAttr);
+  geo.setAttribute('aData', dataAttr);
+
+  const mat = new THREE.ShaderMaterial({
+    uniforms: {
+      uTime: uniforms.uTime,
+      uDepth: uniforms.uDepth,
+      uAbsorptionRGB: uniforms.uAbsorptionRGB,
+      uSunIntensity: uniforms.uSunIntensity,
+    },
+    transparent: true,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+    vertexShader: `
+      attribute vec4 aData; // life, maxLife, baseSize, seed
+      uniform float uDepth;
+      varying float vLifeNorm;
+      varying float vSeed;
+
+      void main() {
+        vLifeNorm = clamp(aData.x / max(aData.y, 0.001), 0.0, 1.0);
+        vSeed = aData.w;
+
+        vec4 mv = modelViewMatrix * vec4(position, 1.0);
+        float dist = max(-mv.z, 0.1);
+
+        // Size expands slightly as bubble ascends and depressurizes, then gently fades
+        float expand = 1.0 + (1.0 - vLifeNorm) * 0.45;
+        float pSize = (aData.z * expand * 42.0) / dist;
+        gl_PointSize = clamp(pSize * vLifeNorm, 2.0, 52.0);
+        gl_Position = projectionMatrix * mv;
+      }
+    `,
+    fragmentShader: `
+      uniform float uDepth;
+      uniform vec3 uAbsorptionRGB;
+      uniform float uSunIntensity;
+      varying float vLifeNorm;
+      varying float vSeed;
+
+      void main() {
+        vec2 p = gl_PointCoord - 0.5;
+        float r = length(p);
+        if (r > 0.5) discard;
+
+        // Spherical bubble meniscus & refractive rim
+        float rim = smoothstep(0.48, 0.28, r) * smoothstep(0.08, 0.36, r);
+        float core = smoothstep(0.24, 0.0, r) * 0.55;
+        float bubbleShine = rim + core;
+
+        // Luminous glint on top-right of bubble
+        float glint = smoothstep(0.12, 0.0, length(p - vec2(0.14, -0.14))) * 0.75;
+        float alpha = (bubbleShine + glint) * vLifeNorm;
+
+        // Color shifts seamlessly from silvery cyan caustic bubbles in shallow sunlit water
+        // to electric emerald/cyan bioluminescent particulate flashes in the abyss
+        float tDeep = smoothstep(220.0, 1200.0, uDepth);
+        vec3 shallowColor = mix(vec3(0.55, 0.92, 1.0), vec3(0.92, 0.98, 1.0), glint);
+        vec3 bioColor = mix(vec3(0.15, 0.88, 1.0), vec3(0.22, 1.0, 0.72), vSeed);
+        vec3 finalColor = mix(shallowColor, bioColor, tDeep);
+
+        gl_FragColor = vec4(finalColor, alpha * 0.92);
+      }
+    `,
+  });
+
+  const points = new THREE.Points(geo, mat);
+  points.frustumCulled = false;
+  points.renderOrder = 10;
+  group.add(points);
+
+  let ringIndex = 0;
+  const _spawnWorld = new THREE.Vector3();
+  const _camDir = new THREE.Vector3();
+  const prevNDC = new THREE.Vector2();
+  let hasPrev = false;
+
+  return {
+    group,
+    update: (time, dt, camera, depth, pointerNDC, pointerSpeed, pointerActive) => {
+      if (pointerActive) {
+        if (!hasPrev) {
+          prevNDC.copy(pointerNDC);
+          hasPrev = true;
+        }
+
+        const dX = pointerNDC.x - prevNDC.x;
+        const dY = pointerNDC.y - prevNDC.y;
+        const speed = Math.hypot(dX, dY);
+        prevNDC.copy(pointerNDC);
+
+        // Spawn bubbles if cursor is sweeping or thrashing through water
+        if (speed > 0.006) {
+          _spawnWorld.set(pointerNDC.x, pointerNDC.y, 0.5);
+          _spawnWorld.unproject(camera);
+          camera.getWorldDirection(_camDir);
+          _spawnWorld.copy(camera.position).addScaledVector(_spawnWorld.sub(camera.position).normalize(), 2.8);
+
+          // Number of bubbles spawned scales with cursor speed
+          const spawnCount = Math.min(4, Math.max(1, Math.floor(speed * 110)));
+          for (let s = 0; s < spawnCount; s++) {
+            const idx = ringIndex;
+            ringIndex = (ringIndex + 1) % count;
+
+            positions[idx * 3] = _spawnWorld.x + (Math.random() - 0.5) * 0.16;
+            positions[idx * 3 + 1] = _spawnWorld.y + (Math.random() - 0.5) * 0.16;
+            positions[idx * 3 + 2] = _spawnWorld.z + (Math.random() - 0.5) * 0.16;
+
+            // Velocity: pushed along cursor sweep + upward buoyant drift + eddy swirl
+            velocities[idx * 3] = dX * 8.0 + (Math.random() - 0.5) * 0.35;
+            velocities[idx * 3 + 1] = dY * 8.0 + 0.45 + Math.random() * 0.55; // buoyant lift!
+            velocities[idx * 3 + 2] = (Math.random() - 0.5) * 0.45;
+
+            const lifeSec = 0.55 + Math.random() * 0.85;
+            aData[idx * 4] = lifeSec;
+            aData[idx * 4 + 1] = lifeSec;
+            aData[idx * 4 + 2] = 0.7 + Math.random() * 1.1;
+            aData[idx * 4 + 3] = Math.random();
+          }
+        }
+      }
+
+      // Physics update: buoyancy, viscous drag, lifetime
+      const dragFactor = Math.exp(-dt * 3.8);
+      let anyAlive = false;
+
+      for (let i = 0; i < count; i++) {
+        if (aData[i * 4] > 0) {
+          anyAlive = true;
+          aData[i * 4] = Math.max(0, aData[i * 4] - dt);
+
+          velocities[i * 3] *= dragFactor;
+          velocities[i * 3 + 1] = velocities[i * 3 + 1] * dragFactor + dt * 0.28;
+          velocities[i * 3 + 2] *= dragFactor;
+
+          positions[i * 3] += velocities[i * 3] * dt;
+          positions[i * 3 + 1] += velocities[i * 3 + 1] * dt;
+          positions[i * 3 + 2] += velocities[i * 3 + 2] * dt;
+
+          if (aData[i * 4] <= 0) {
+            positions[i * 3 + 1] = -9999;
+          }
+        }
+      }
+
+      if (anyAlive || pointerActive) {
+        posAttr.needsUpdate = true;
+        dataAttr.needsUpdate = true;
+      }
+    },
+    dispose: () => {
+      geo.dispose();
+      mat.dispose();
+    },
+  };
+}
+
