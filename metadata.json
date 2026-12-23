@@ -1,0 +1,6 @@
+{
+  "name": "THE DESCENT",
+  "description": "A photoreal, scroll-driven 3D ocean dive from the sunlit surface to the Challenger Deep at 10,935 meters.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
