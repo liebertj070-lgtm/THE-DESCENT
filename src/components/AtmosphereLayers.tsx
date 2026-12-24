@@ -130,6 +130,8 @@ export function AtmosphereLayers() {
 
   // Foreground oversized DOF parallax + shallow caustics opacity (zero React re-renders)
   useEffect(() => {
+    if (!diveStarted) return;
+
     let targetX = 0;
     let targetY = 0;
     let curX = 0;
@@ -179,7 +181,7 @@ export function AtmosphereLayers() {
       window.removeEventListener('pointermove', onMove);
       cancelAnimationFrame(rafId);
     };
-  }, []);
+  }, [diveStarted]);
 
   if (!diveStarted) return null;
 

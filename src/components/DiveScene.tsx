@@ -245,7 +245,6 @@ export function DiveScene() {
       setLoadStatus('LOADING ATMOSPHERE');
       const plates = [
         '/assets/descent/title-surface.jpg',
-        '/assets/descent/zone-sunlit.jpg',
         '/assets/descent/zone-twilight.jpg',
       ];
       let platesDone = 0;

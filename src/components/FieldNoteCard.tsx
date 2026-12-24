@@ -2,27 +2,45 @@ import { ExternalLink, X } from 'lucide-react';
 import { CreatureData } from '../data/descent';
 import { useDiveStore } from '../store/useDiveStore';
 
-function getInsetPlate(creature: CreatureData): string {
-  if (creature.id === 'manta-ray') return '/assets/descent/inset-manta.jpg';
-  if (creature.id === 'humpback-whale' || creature.id === 'whale-fall') {
-    return '/assets/descent/inset-whale.jpg';
-  }
-  if (creature.id === 'giant-squid' || creature.id === 'vampire-squid') {
-    return '/assets/descent/inset-squid.jpg';
-  }
+const SPECIES_PLATES: Record<string, { src: string; imgClassName?: string }> = {
+  'sea-turtle': { src: '/assets/descent/inset-sea-turtle.jpg', imgClassName: 'object-center' },
+  'manta-ray': { src: '/assets/descent/inset-manta.jpg', imgClassName: 'object-center' },
+  'humpback-whale': { src: '/assets/descent/inset-whale.jpg', imgClassName: 'object-center' },
+  lanternfish: { src: '/assets/descent/zone-twilight.jpg', imgClassName: 'object-[48%_42%]' },
+  'crystal-jelly': { src: '/assets/descent/inset-crown-jelly.jpg', imgClassName: 'object-[50%_38%]' },
+  'giant-squid': { src: '/assets/descent/inset-squid.jpg', imgClassName: 'object-center' },
+  anglerfish: { src: '/assets/descent/zone-midnight.jpg', imgClassName: 'object-[46%_46%]' },
+  'vampire-squid': { src: '/assets/descent/inset-vampire-squid.jpg', imgClassName: 'object-center' },
+  siphonophore: { src: '/assets/descent/inset-siphonophore.jpg', imgClassName: 'object-[46%_50%]' },
+  'hydrothermal-vent': {
+    src: '/assets/descent/inset-hydrothermal-vent.jpg',
+    imgClassName: 'object-[48%_56%]',
+  },
+  shipwreck: { src: '/assets/descent/inset-shipwreck.jpg', imgClassName: 'object-[50%_52%]' },
+  'whale-fall': { src: '/assets/descent/zone-abyssal.jpg', imgClassName: 'object-[44%_66%]' },
+  'hadal-snailfish': { src: '/assets/descent/zone-hadal.jpg', imgClassName: 'object-[46%_54%]' },
+  'hadal-amphipod': {
+    src: '/assets/descent/zone-hadal.jpg',
+    imgClassName: 'object-[68%_42%] scale-150 origin-[68%_42%]',
+  },
+};
+
+function getInsetPlate(creature: CreatureData): { src: string; imgClassName?: string } {
+  const exact = SPECIES_PLATES[creature.id];
+  if (exact) return exact;
   switch (creature.zoneId) {
     case 'sunlit':
-      return '/assets/descent/zone-sunlit.jpg';
+      return { src: '/assets/descent/zone-sunlit.jpg' };
     case 'twilight':
-      return '/assets/descent/zone-twilight.jpg';
+      return { src: '/assets/descent/zone-twilight.jpg' };
     case 'midnight':
-      return '/assets/descent/zone-midnight.jpg';
+      return { src: '/assets/descent/zone-midnight.jpg' };
     case 'abyssal':
-      return '/assets/descent/zone-abyssal.jpg';
+      return { src: '/assets/descent/zone-abyssal.jpg' };
     case 'hadal':
-      return '/assets/descent/zone-hadal.jpg';
+      return { src: '/assets/descent/zone-hadal.jpg' };
     default:
-      return '/assets/descent/zone-challenger.jpg';
+      return { src: '/assets/descent/zone-challenger.jpg' };
   }
 }
 
@@ -32,7 +50,7 @@ export function FieldNoteCard() {
 
   if (!selectedCreature) return null;
 
-  const plateSrc = getInsetPlate(selectedCreature);
+  const plate = getInsetPlate(selectedCreature);
 
   return (
     <aside
@@ -42,9 +60,11 @@ export function FieldNoteCard() {
       {/* Inset photographic plate */}
       <div className="relative h-36 w-full shrink-0 overflow-hidden bg-[#03263F]">
         <img
-          src={plateSrc}
+          src={plate.src}
           alt={selectedCreature.name}
-          className="w-full h-full object-cover"
+          decoding="async"
+          referrerPolicy="no-referrer"
+          className={`w-full h-full object-cover ${plate.imgClassName ?? 'object-center'}`}
         />
         <div
           aria-hidden="true"
