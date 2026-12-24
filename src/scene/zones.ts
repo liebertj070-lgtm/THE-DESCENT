@@ -5,21 +5,15 @@ import { ResolvedQuality } from '../store/useDiveStore';
 import {
   AnimatedEntity,
   createAmphipodSwarm,
-  createAnglerfish,
   createBaitballAndPredators,
   createBioluminescentJellyfish,
   createBoidsSchool,
   createCombJellyCluster,
   createDeepScatteringLayer,
   createGiantSiphonophore,
-  createGiantSquid,
   createHadalSnailfish,
   createHeroReefFish,
-  createHumpbackWhale,
-  createMantaRay,
   createSalpChain,
-  createSeaTurtle,
-  createVampireSquid,
 } from './creatures';
 import {
   createZoneModelManager,
@@ -42,7 +36,6 @@ interface HeroGlbSlot {
   creatureId: string;
   modelKey: ModelKey;
   parent: THREE.Object3D;
-  fallbackObjects: THREE.Object3D[];
   glbScale: number;
   isJelly?: boolean;
   jellyPhase?: number;
@@ -97,6 +90,11 @@ export interface OceanZonesHandle {
   getModelStatus: () => ReadonlyMap<ModelKey, 'loading' | 'glb' | 'fallback'>;
   preloadZone: (zoneId: string) => void;
   preloadForStop: (stopIndex: number) => void;
+  preloadModels: (
+    keys: ModelKey[],
+    onProgress?: (fraction: number, loadedCount: number, total: number, key: ModelKey) => void
+  ) => Promise<void>;
+  mountZoneImmediate: (zoneId: string) => void;
   update: (
     time: number,
     dt: number,
@@ -113,6 +111,21 @@ function tagClickable(root: THREE.Object3D, creatureId: string) {
   root.traverse((child) => {
     child.userData.creatureId = creatureId;
   });
+}
+
+/**
+ * Lightweight empty anchor carrying only the hero GLB's swimming motion path.
+ * Avoids building/rendering heavy procedural fallback geometry that would otherwise
+ * briefly flash before swapping to the GLB model.
+ */
+function createHeroGlbAnchor(
+  onUpdate: (group: THREE.Group, time: number) => void
+): AnimatedEntity {
+  const group = new THREE.Group();
+  return {
+    group,
+    update: (time) => onUpdate(group, time),
+  };
 }
 
 function buildDisplacedTerrain(
@@ -199,7 +212,80 @@ export function buildOceanZones(
 
   const _ambDummy = new THREE.Object3D();
   const _activeZoneIds = new Set<string>();
+  const _lightWorldPos = new THREE.Vector3();
   let disposed = false;
+
+  // Fixed pool of 7 THREE.PointLight instances on `root` so EVERY hero rim/accent light and
+  // environment light (ventLight, ventRim, wreckRim, wfRim) illuminates the active zone
+  // simultaneously with zero lights dropped and zero shader recompiles across zones.
+  const ACTIVE_LIGHT_POOL_SIZE = 7;
+  const activeLightPool: THREE.PointLight[] = [];
+  for (let i = 0; i < ACTIVE_LIGHT_POOL_SIZE; i++) {
+    const pt = new THREE.PointLight(0xffffff, 0, 22, 1.4);
+    pt.visible = true;
+    root.add(pt);
+    activeLightPool.push(pt);
+  }
+
+  // Virtual hero GLB lights (mapped into activeLightPool each frame)
+  interface VirtualHeroLight {
+    slot: HeroGlbSlot;
+    localPos: [number, number, number];
+    color: number;
+    distance: number;
+    decay: number;
+    intensity: number;
+  }
+  const virtualHeroLights: VirtualHeroLight[] = [];
+
+  // Virtual static lights hoisted from chunk hierarchies (original PointLights removed & disposed)
+  interface HoistedLight {
+    anchor: THREE.Object3D;
+    chunkId: string;
+    chunkGroup: THREE.Group;
+    color: number;
+    distance: number;
+    decay: number;
+    baseIntensity: number;
+    sourceLight?: THREE.PointLight; // kept off-scene only so customUpdate can keep modulating .intensity
+    isDynamic: boolean;
+  }
+  const hoistedLights: HoistedLight[] = [];
+
+  // Reusable per-frame candidate buffer (zero GC allocations)
+  interface LightCandidate {
+    x: number;
+    y: number;
+    z: number;
+    color: number;
+    distance: number;
+    decay: number;
+    intensity: number;
+    score: number;
+  }
+  const _lightCandidates: LightCandidate[] = Array.from({ length: 24 }, () => ({
+    x: 0,
+    y: 0,
+    z: 0,
+    color: 0xffffff,
+    distance: 20,
+    decay: 1.4,
+    intensity: 0,
+    score: 0,
+  }));
+
+  const isLocalVisibleChain = (obj: THREE.Object3D, stopAt: THREE.Object3D): boolean => {
+    let cur: THREE.Object3D | null = obj;
+    while (cur && cur !== stopAt) {
+      if (!cur.visible) return false;
+      cur = cur.parent;
+    }
+    return true;
+  };
+
+  // Stagger GLB mounts one task per frame so GPU uploads never stack into a single-frame spike
+  type MountTask = { rt: ChunkGlbRuntime; token: number; run: () => void };
+  const pendingMountQueue: MountTask[] = [];
 
   const updateHeroJellyPulse = (rt: ChunkGlbRuntime, time: number) => {
     for (const slot of rt.heroSlots) {
@@ -246,105 +332,142 @@ export function buildOceanZones(
     }
   };
 
+  const releaseSlotLights = (slot: HeroGlbSlot) => {
+    for (let i = virtualHeroLights.length - 1; i >= 0; i--) {
+      if (virtualHeroLights[i].slot === slot) {
+        virtualHeroLights.splice(i, 1);
+      }
+    }
+  };
+
+  const assignPooledLight = (
+    slot: HeroGlbSlot,
+    cfg: { color: number; intensity: number; distance: number; decay: number; position: [number, number, number] }
+  ) => {
+    virtualHeroLights.push({
+      slot,
+      localPos: cfg.position,
+      color: cfg.color,
+      distance: cfg.distance,
+      decay: cfg.decay,
+      intensity: cfg.intensity,
+    });
+  };
+
   const mountChunkGlbs = (rt: ChunkGlbRuntime) => {
     if (disposed || rt.state !== 'idle') return;
     rt.state = 'loading';
     const myToken = ++rt.token;
 
+    const slotsByKey = new Map<ModelKey, HeroGlbSlot[]>();
+    const ambByKey = new Map<ModelKey, AmbientGlbSpec[]>();
     const keys = new Set<ModelKey>();
-    for (const slot of rt.heroSlots) keys.add(slot.modelKey);
-    for (const spec of rt.ambientSpecs) keys.add(spec.modelKey);
-
-    const loads: Array<Promise<[ModelKey, NormalizedModelAsset | null]>> = [];
-    for (const key of keys) {
-      loads.push(modelManager.acquireModel(rt.id, key).then((asset) => [key, asset]));
+    for (const slot of rt.heroSlots) {
+      keys.add(slot.modelKey);
+      const arr = slotsByKey.get(slot.modelKey) ?? [];
+      arr.push(slot);
+      slotsByKey.set(slot.modelKey, arr);
+    }
+    for (const spec of rt.ambientSpecs) {
+      keys.add(spec.modelKey);
+      const arr = ambByKey.get(spec.modelKey) ?? [];
+      arr.push(spec);
+      ambByKey.set(spec.modelKey, arr);
     }
 
-    void Promise.all(loads).then((results) => {
-      if (disposed || rt.token !== myToken) return;
-      const loaded = new Map<ModelKey, NormalizedModelAsset>();
-      for (const [k, asset] of results) {
-        if (asset) loaded.set(k, asset);
-      }
-
-      // 1. Hot-swap hero creatures (leaving procedural fallback active if GLB failed)
-      for (const slot of rt.heroSlots) {
-        const asset = loaded.get(slot.modelKey);
-        if (!asset) continue;
-
-        const wrapper = new THREE.Group();
-        const mesh = new THREE.Mesh(asset.geometry, asset.heroMaterial);
-        wrapper.add(mesh);
-
-        if (slot.accentLight) {
-          const cfg = slot.accentLight;
-          const pt = new THREE.PointLight(cfg.color, cfg.intensity, cfg.distance, cfg.decay);
-          pt.position.set(cfg.position[0], cfg.position[1], cfg.position[2]);
-          wrapper.add(pt);
-          if (cfg.bulbRadius && cfg.bulbColor !== undefined) {
-            const bulb = new THREE.Mesh(
-              new THREE.SphereGeometry(cfg.bulbRadius, 12, 12),
-              new THREE.MeshBasicMaterial({ color: cfg.bulbColor })
-            );
-            bulb.position.copy(pt.position);
-            wrapper.add(bulb);
-          }
-        }
-
-        if (slot.fillLight) {
-          const fl = slot.fillLight;
-          const fillPt = new THREE.PointLight(fl.color, fl.intensity, fl.distance, fl.decay);
-          fillPt.position.set(fl.position[0], fl.position[1], fl.position[2]);
-          wrapper.add(fillPt);
-        }
-
-        wrapper.scale.setScalar(slot.glbScale);
-        tagClickable(wrapper, slot.creatureId);
-        slot.parent.add(wrapper);
-        slot.mountedMesh = wrapper;
-
-        // Hide procedural fallback geometry while GLB is mounted
-        for (const fb of slot.fallbackObjects) {
-          fb.visible = false;
-        }
-      }
-
-      // 2. Build fog-faded instanced ambient clones along the camera path between stops
-      for (const spec of rt.ambientSpecs) {
-        const asset = loaded.get(spec.modelKey);
-        if (!asset) continue;
-        const limit = capCount(spec.placements.length);
-        const seeds: AmbientGlbSeed[] = [];
-        for (let i = 0; i < limit; i++) {
-          const [depthM, x, z, rx, rz, speed] = spec.placements[i];
-          const [sMin, sMax] = spec.scaleRange;
-          const t = limit > 1 ? i / (limit - 1) : 0.5;
-          seeds.push({
-            x,
-            y: depthToWorldY(depthM),
-            z,
-            rx,
-            rz,
-            speed,
-            phase: i * 1.73 + 0.4,
-            scale: sMin + (sMax - sMin) * ((t * 0.65 + ((i * 37) % 100) / 100 * 0.35)),
-            isJelly: asset.isJelly,
-          });
-        }
-        const inst = new THREE.InstancedMesh(asset.geometry, asset.material, seeds.length);
-        inst.frustumCulled = false;
-        inst.name = `ambient-${rt.id}-${spec.modelKey}`;
-        rt.group.add(inst);
-        rt.ambientLayers.push({ mesh: inst, seeds });
-      }
-
+    let remaining = keys.size;
+    if (remaining === 0) {
       rt.state = 'mounted';
-    });
+      return;
+    }
+
+    for (const key of keys) {
+      void modelManager.acquireModel(rt.id, key).then((asset) => {
+        if (disposed || rt.token !== myToken) return;
+        pendingMountQueue.push({
+          rt,
+          token: myToken,
+          run: () => {
+            if (disposed || rt.token !== myToken) return;
+            if (asset) {
+              // 1. Hot-swap hero creatures using this GLB (reusing pre-allocated PointLight pool)
+              const slots = slotsByKey.get(key) ?? [];
+              for (const slot of slots) {
+                const wrapper = new THREE.Group();
+                const mesh = new THREE.Mesh(asset.geometry, asset.heroMaterial);
+                wrapper.add(mesh);
+
+                if (slot.accentLight) {
+                  const cfg = slot.accentLight;
+                  assignPooledLight(slot, cfg);
+                  if (cfg.bulbRadius && cfg.bulbColor !== undefined) {
+                    const bulb = new THREE.Mesh(
+                      new THREE.SphereGeometry(cfg.bulbRadius, 12, 12),
+                      new THREE.MeshBasicMaterial({ color: cfg.bulbColor })
+                    );
+                    bulb.position.set(cfg.position[0], cfg.position[1], cfg.position[2]);
+                    wrapper.add(bulb);
+                  }
+                }
+
+                if (slot.fillLight) {
+                  assignPooledLight(slot, slot.fillLight);
+                }
+
+                wrapper.scale.setScalar(slot.glbScale);
+                tagClickable(wrapper, slot.creatureId);
+                slot.parent.add(wrapper);
+                slot.mountedMesh = wrapper;
+              }
+
+              // 2. Build fog-faded instanced ambient clones using this GLB
+              const ambSpecs = ambByKey.get(key) ?? [];
+              for (const spec of ambSpecs) {
+                const limit = capCount(spec.placements.length);
+                const seeds: AmbientGlbSeed[] = [];
+                for (let i = 0; i < limit; i++) {
+                  const [depthM, x, z, rx, rz, speed] = spec.placements[i];
+                  const [sMin, sMax] = spec.scaleRange;
+                  const t = limit > 1 ? i / (limit - 1) : 0.5;
+                  seeds.push({
+                    x,
+                    y: depthToWorldY(depthM),
+                    z,
+                    rx,
+                    rz,
+                    speed,
+                    phase: i * 1.73 + 0.4,
+                    scale: sMin + (sMax - sMin) * ((t * 0.65 + ((i * 37) % 100) / 100 * 0.35)),
+                    isJelly: asset.isJelly,
+                  });
+                }
+                const inst = new THREE.InstancedMesh(asset.geometry, asset.material, seeds.length);
+                inst.frustumCulled = false;
+                inst.name = `ambient-${rt.id}-${spec.modelKey}`;
+                rt.group.add(inst);
+                rt.ambientLayers.push({ mesh: inst, seeds });
+              }
+            }
+
+            remaining--;
+            if (remaining <= 0) {
+              rt.state = 'mounted';
+            }
+          },
+        });
+      });
+    }
   };
 
   const unmountChunkGlbs = (rt: ChunkGlbRuntime) => {
     rt.token++;
+    for (let i = pendingMountQueue.length - 1; i >= 0; i--) {
+      if (pendingMountQueue[i].rt === rt) {
+        pendingMountQueue.splice(i, 1);
+      }
+    }
     for (const slot of rt.heroSlots) {
+      releaseSlotLights(slot);
       if (slot.mountedMesh) {
         slot.mountedMesh.traverse((obj) => {
           const m = obj as THREE.Mesh;
@@ -356,9 +479,6 @@ export function buildOceanZones(
         });
         slot.parent.remove(slot.mountedMesh);
         slot.mountedMesh = null;
-      }
-      for (const fb of slot.fallbackObjects) {
-        fb.visible = true;
       }
     }
     for (const layer of rt.ambientLayers) {
@@ -381,11 +501,21 @@ export function buildOceanZones(
     const group = new THREE.Group();
     const entities: AnimatedEntity[] = [];
 
-    // Sea Turtle (Stop 1 · 46m dedicated hero; larger in open sunlit water — no coral blobs or close cliff)
-    const turtle = createSeaTurtle(textures, uniforms);
-    const turtleFallback = [...turtle.group.children];
-    turtle.group.position.set(3.2, depthToWorldY(46) - 0.15, -10.8);
-    turtle.group.scale.setScalar(1.0);
+    // Sea Turtle (Stop 1 · 46m dedicated GLB hero — no procedural fallback mesh)
+    const turtleBaseY = depthToWorldY(46) - 0.15;
+    const turtle = createHeroGlbAnchor((g, time) => {
+      const a = time * 0.24;
+      g.position.x = 3.2 + Math.sin(a) * 1.1;
+      g.position.z = -10.8 + Math.cos(a * 0.8) * 0.5;
+      g.position.y = turtleBaseY + Math.sin(time * 1.0) * 0.22;
+      g.rotation.set(
+        -0.06 + Math.sin(time * 0.7) * 0.03,
+        -Math.PI * 0.42 + Math.sin(a * 0.9) * 0.14,
+        0.24 + Math.sin(a) * 0.04,
+        'YXZ'
+      );
+    });
+    turtle.group.position.set(3.2, turtleBaseY, -10.8);
     attachAnchor(turtle.group, 'sea-turtle', 0, 0, 0);
     group.add(turtle.group);
     entities.push(turtle);
@@ -414,26 +544,41 @@ export function buildOceanZones(
     group.add(baitball.group);
     entities.push(baitball);
 
-    // Manta Ray (Stop 2 · 118m dedicated hero; larger with spread wings banked into sunlight, clear of any cliff)
-    const manta1 = createMantaRay(textures, uniforms, 0, {
-      centerX: 3.0,
-      centerZ: -13.6,
-      radiusX: 0.9,
-      radiusZ: 0.4,
+    // Manta Ray (Stop 2 · 118m dedicated GLB hero — no procedural fallback mesh)
+    const mantaBaseY = depthToWorldY(118) - 0.1;
+    const manta1 = createHeroGlbAnchor((g, time) => {
+      const a = time * 0.28;
+      g.position.x = 3.0 + Math.sin(a) * 0.9;
+      g.position.z = -13.6 + Math.cos(a * 0.75) * 0.4;
+      g.position.y = mantaBaseY;
+      g.rotation.set(
+        -0.16 + Math.sin(time * 0.52) * 0.04,
+        -Math.PI * 0.34 + Math.sin(a * 0.8) * 0.1,
+        0.76 + Math.sin(time * 0.45) * 0.06,
+        'YXZ'
+      );
     });
-    const manta1Fallback = [...manta1.group.children];
-    manta1.group.position.set(3.0, depthToWorldY(118) - 0.1, -13.6);
-    manta1.group.scale.setScalar(1.0);
+    manta1.group.position.set(3.0, mantaBaseY, -13.6);
     attachAnchor(manta1.group, 'manta-ray', 0, 0, 0);
     group.add(manta1.group);
     entities.push(manta1);
     clickables.push(manta1.group);
 
-    // Hero Humpback Whale Pass (Stop 3 · 165m dedicated hero; clean solo silhouette)
-    const whale = createHumpbackWhale(textures, uniforms);
-    const whaleFallback = [...whale.group.children];
-    whale.group.position.set(4.6, depthToWorldY(165) - 0.25, -24.0);
-    whale.group.scale.setScalar(1.0);
+    // Hero Humpback Whale Pass (Stop 3 · 165m dedicated GLB hero — no procedural fallback mesh)
+    const whaleBaseY = depthToWorldY(165) - 0.25;
+    const whale = createHeroGlbAnchor((g, time) => {
+      const a = time * 0.18;
+      g.position.x = 4.6 + Math.sin(a) * 1.4;
+      g.position.z = -24.0 + Math.cos(a * 0.7) * 0.6;
+      g.position.y = whaleBaseY;
+      g.rotation.set(
+        Math.sin(time * 0.42) * 0.025,
+        -Math.PI * 0.46 + Math.sin(a * 0.85) * 0.12,
+        0.08 + Math.sin(a * 0.7) * 0.03,
+        'YXZ'
+      );
+    });
+    whale.group.position.set(4.6, whaleBaseY, -24.0);
     attachAnchor(whale.group, 'humpback-whale', 0, 0, 0);
     group.add(whale.group);
     entities.push(whale);
@@ -447,7 +592,6 @@ export function buildOceanZones(
           creatureId: 'sea-turtle',
           modelKey: 'green-sea-turtle',
           parent: turtle.group,
-          fallbackObjects: turtleFallback,
           glbScale: 3.6,
           mountedMesh: null,
           accentLight: {
@@ -462,7 +606,6 @@ export function buildOceanZones(
           creatureId: 'manta-ray',
           modelKey: 'giant-manta-ray',
           parent: manta1.group,
-          fallbackObjects: manta1Fallback,
           glbScale: 5.8,
           mountedMesh: null,
           accentLight: {
@@ -484,7 +627,6 @@ export function buildOceanZones(
           creatureId: 'humpback-whale',
           modelKey: 'humpback-whale',
           parent: whale.group,
-          fallbackObjects: whaleFallback,
           glbScale: 11.4,
           mountedMesh: null,
           accentLight: {
@@ -569,7 +711,7 @@ export function buildOceanZones(
     group.add(salps2.group);
     entities.push(salps2);
 
-    // Bioluminescent Jellyfish Bloom (Stop 5 · 740m dedicated hero lions-mane-jellyfish.glb)
+    // Bioluminescent Jellyfish Bloom (Stop 5 · 740m dedicated hero lions-mane-jellyfish.glb — no fallback mesh)
     const jellySpecs: Array<[number, number, number, number, number]> = [
       [3.4, 740, -11.5, 0x26ffd4, 1.0],
       [7.8, 695, -22.2, 0x628dff, 0.78],
@@ -579,30 +721,46 @@ export function buildOceanZones(
       [2.2, 650, -19.6, 0x3ae8ff, 0.72],
     ];
     let heroJellyGroup: THREE.Object3D | null = null;
-    let heroJellyFallback: THREE.Object3D[] = [];
     const jellyCount = quality === 'low' ? 4 : jellySpecs.length;
     for (let i = 0; i < jellyCount; i++) {
       const [x, dM, z, col, sc] = jellySpecs[i];
-      const jelly = createBioluminescentJellyfish(uniforms, col, sc);
       if (i === 0) {
-        heroJellyGroup = jelly.group;
-        heroJellyFallback = [...jelly.group.children];
+        const baseY = depthToWorldY(dM) - 0.2;
+        const heroJelly = createHeroGlbAnchor((g, time) => {
+          g.position.x = x + Math.cos(time * 0.35 + 0.3) * 0.55;
+          g.position.y = baseY + Math.sin(time * 0.8 + 0.3) * 0.9;
+          g.position.z = z;
+        });
+        heroJelly.group.position.set(x, baseY, z);
+        heroJellyGroup = heroJelly.group;
+        attachAnchor(heroJelly.group, 'crystal-jelly', 0, 0, 0);
+        group.add(heroJelly.group);
+        entities.push(heroJelly);
+        clickables.push(heroJelly.group);
+      } else {
+        const jelly = createBioluminescentJellyfish(uniforms, col, sc);
+        jelly.group.position.set(x, depthToWorldY(dM), z);
+        group.add(jelly.group);
+        entities.push(jelly);
+        clickables.push(jelly.group);
       }
-      jelly.group.position.set(x, depthToWorldY(dM) + (i === 0 ? -0.2 : 0), z);
-      if (i === 0) {
-        jelly.group.scale.setScalar(1.0);
-        attachAnchor(jelly.group, 'crystal-jelly', 0, 0, 0);
-      }
-      group.add(jelly.group);
-      entities.push(jelly);
-      clickables.push(jelly.group);
     }
 
-    // Giant Squid (Stop 6 · 960m dedicated hero; swapped for giant-squid.glb)
-    const squid = createGiantSquid(textures, uniforms);
-    const squidFallback = [...squid.group.children];
-    squid.group.position.set(4.8, depthToWorldY(960) - 0.3, -18.2);
-    squid.group.scale.setScalar(1.0);
+    // Giant Squid (Stop 6 · 960m dedicated GLB hero — no procedural fallback mesh)
+    const squidBaseY = depthToWorldY(960) - 0.3;
+    const squid = createHeroGlbAnchor((g, time) => {
+      const a = time * 0.22;
+      g.position.x = 4.6 + Math.sin(a) * 1.2;
+      g.position.z = -18.2 + Math.cos(a * 0.7) * 0.55;
+      g.position.y = squidBaseY;
+      g.rotation.set(
+        0.04 + Math.sin(time * 0.65) * 0.03,
+        -Math.PI * 0.48 + Math.sin(a * 0.9) * 0.12,
+        0.22 + Math.sin(time * 0.7) * 0.04,
+        'YXZ'
+      );
+    });
+    squid.group.position.set(4.8, squidBaseY, -18.2);
     attachAnchor(squid.group, 'giant-squid', 0, 0, 0);
     group.add(squid.group);
     entities.push(squid);
@@ -618,7 +776,6 @@ export function buildOceanZones(
                 creatureId: 'crystal-jelly',
                 modelKey: 'lions-mane-jellyfish' as ModelKey,
                 parent: heroJellyGroup,
-                fallbackObjects: heroJellyFallback,
                 glbScale: 3.6,
                 isJelly: true,
                 jellyPhase: 0.3,
@@ -637,7 +794,6 @@ export function buildOceanZones(
           creatureId: 'giant-squid',
           modelKey: 'giant-squid',
           parent: squid.group,
-          fallbackObjects: squidFallback,
           glbScale: 6.6,
           mountedMesh: null,
           accentLight: {
@@ -692,7 +848,7 @@ export function buildOceanZones(
     );
 
     root.add(group);
-    chunks.push({ id: 'twilight', minY: -440, maxY: -90, group, entities });
+    chunks.push({ id: 'twilight', minY: -440, maxY: -126, group, entities });
   }
 
   // ============================================================================
@@ -702,21 +858,41 @@ export function buildOceanZones(
     const group = new THREE.Group();
     const entities: AnimatedEntity[] = [];
 
-    // Anglerfish (Stop 7 · 1,450m dedicated hero; swapped for anglerfish.glb)
-    const angler = createAnglerfish(textures, uniforms);
-    const anglerFallback = [...angler.group.children];
-    angler.group.position.set(3.2, depthToWorldY(1450) - 0.2, -11.0);
-    angler.group.scale.setScalar(1.0);
+    // Anglerfish (Stop 7 · 1,450m dedicated GLB hero — no procedural fallback mesh)
+    const anglerBaseY = depthToWorldY(1450) - 0.2;
+    const angler = createHeroGlbAnchor((g, time) => {
+      const a = time * 0.24;
+      g.position.x = 3.2 + Math.sin(a) * 0.95;
+      g.position.z = -11.0 + Math.cos(a * 0.75) * 0.42;
+      g.position.y = anglerBaseY + Math.sin(time * 0.85) * 0.22;
+      g.rotation.set(
+        Math.sin(time * 0.55) * 0.03,
+        Math.PI * 0.44 + Math.sin(a * 0.85) * 0.12,
+        -0.05 + Math.sin(a) * 0.03,
+        'YXZ'
+      );
+    });
+    angler.group.position.set(3.2, anglerBaseY, -11.0);
     attachAnchor(angler.group, 'anglerfish', 0, 0, 0);
     group.add(angler.group);
     entities.push(angler);
     clickables.push(angler.group);
 
-    // Vampire Squid (Stop 8 · 1,900m dedicated hero; swapped for vampire-squid.glb)
-    const vampire = createVampireSquid(uniforms);
-    const vampireFallback = [...vampire.group.children];
-    vampire.group.position.set(3.2, depthToWorldY(1900) - 0.15, -12.6);
-    vampire.group.scale.setScalar(1.0);
+    // Vampire Squid (Stop 8 · 1,900m dedicated GLB hero — no procedural fallback mesh)
+    const vampireBaseY = depthToWorldY(1900) - 0.15;
+    const vampire = createHeroGlbAnchor((g, time) => {
+      const a = time * 0.22;
+      g.position.x = 3.2 + Math.sin(a) * 0.85;
+      g.position.z = -12.6 + Math.cos(a * 0.75) * 0.4;
+      g.position.y = vampireBaseY + Math.sin(time * 0.8) * 0.2;
+      g.rotation.set(
+        -0.08 + Math.sin(time * 0.5) * 0.03,
+        Math.PI * 0.46 + Math.sin(a * 0.85) * 0.1,
+        -0.22 + Math.sin(a) * 0.03,
+        'YXZ'
+      );
+    });
+    vampire.group.position.set(3.2, vampireBaseY, -12.6);
     attachAnchor(vampire.group, 'vampire-squid', 0, 0, 0);
     group.add(vampire.group);
     entities.push(vampire);
@@ -1039,7 +1215,6 @@ export function buildOceanZones(
           creatureId: 'anglerfish',
           modelKey: 'anglerfish',
           parent: angler.group,
-          fallbackObjects: anglerFallback,
           glbScale: 3.0,
           mountedMesh: null,
           accentLight: {
@@ -1063,7 +1238,6 @@ export function buildOceanZones(
           creatureId: 'vampire-squid',
           modelKey: 'vampire-squid',
           parent: vampire.group,
-          fallbackObjects: vampireFallback,
           glbScale: 2.85,
           isJelly: false,
           mountedMesh: null,
@@ -1123,6 +1297,7 @@ export function buildOceanZones(
         ventLight.intensity = 24 + Math.sin(time * 7.2) * 5 + Math.cos(time * 13.0) * 3;
       },
     });
+    ventLight.userData.__dynamicLight = true;
   }
 
   // ============================================================================
@@ -1410,6 +1585,37 @@ export function buildOceanZones(
     chunks.push({ id: 'hadal', minY: -1220, maxY: -790, group, entities });
   }
 
+  // Convert every static chunk PointLight into a virtual descriptor and remove it from the scene graph
+  // so only the 7 pooled lights on `root` ever exist in WebGL shaders (100% of active zone lights).
+  root.updateMatrixWorld(true);
+  for (const chunk of chunks) {
+    const found: THREE.PointLight[] = [];
+    chunk.group.traverse((obj) => {
+      if ((obj as THREE.PointLight).isPointLight) {
+        found.push(obj as THREE.PointLight);
+      }
+    });
+    for (const light of found) {
+      const parent = light.parent;
+      if (!parent) continue;
+      const anchor = new THREE.Object3D();
+      anchor.position.copy(light.position);
+      parent.add(anchor);
+      parent.remove(light);
+      hoistedLights.push({
+        anchor,
+        chunkId: chunk.id,
+        chunkGroup: chunk.group,
+        color: light.color.getHex(),
+        distance: light.distance,
+        decay: light.decay,
+        baseIntensity: light.intensity,
+        sourceLight: light.userData.__dynamicLight ? light : undefined,
+        isDynamic: Boolean(light.userData.__dynamicLight),
+      });
+    }
+  }
+
   const preloadZone = (zoneId: string) => {
     const rt = chunkRuntimes.get(zoneId);
     if (!rt) return;
@@ -1427,6 +1633,42 @@ export function buildOceanZones(
     preloadZone(stop.zoneId);
   };
 
+  const preloadModels = async (
+    keys: ModelKey[],
+    onProgress?: (fraction: number, loadedCount: number, total: number, key: ModelKey) => void
+  ): Promise<void> => {
+    const unique = Array.from(new Set(keys));
+    const total = unique.length;
+    if (total === 0) return;
+    const ratios = new Map<ModelKey, number>();
+    let done = 0;
+    const emit = (key: ModelKey) => {
+      let sum = 0;
+      for (const k of unique) sum += ratios.get(k) ?? 0;
+      onProgress?.(sum / total, done, total, key);
+    };
+    await Promise.all(
+      unique.map(async (key) => {
+        try {
+          await modelManager.preloadModel(key, (r) => {
+            ratios.set(key, Math.max(ratios.get(key) ?? 0, r));
+            emit(key);
+          });
+        } finally {
+          ratios.set(key, 1);
+          done += 1;
+          emit(key);
+        }
+      })
+    );
+  };
+
+  const mountZoneImmediate = (zoneId: string) => {
+    const rt = chunkRuntimes.get(zoneId);
+    if (!rt) return;
+    if (rt.state === 'idle') mountChunkGlbs(rt);
+  };
+
   return {
     root,
     chunks,
@@ -1435,9 +1677,17 @@ export function buildOceanZones(
     getModelStatus: () => modelManager.getLoadedMap(),
     preloadZone,
     preloadForStop,
+    preloadModels,
+    mountZoneImmediate,
     update: (time, dt, camPos, headlampPos, headlampDir, headlampIntensity) => {
       _activeZoneIds.clear();
       let exitedAny = false;
+
+      // Drain at most 1 queued GLB mount per frame so GPU uploads never hitch
+      if (pendingMountQueue.length > 0) {
+        const task = pendingMountQueue.shift()!;
+        task.run();
+      }
 
       for (const chunk of chunks) {
         const active = camPos.y >= chunk.minY && camPos.y <= chunk.maxY;
@@ -1448,7 +1698,7 @@ export function buildOceanZones(
           _activeZoneIds.add(chunk.id);
           if (rt) {
             if (rt.state === 'idle') mountChunkGlbs(rt);
-            if (rt.state === 'mounted') {
+            if (rt.state === 'mounted' || rt.ambientLayers.length > 0) {
               updateHeroJellyPulse(rt, time);
               updateAmbientLayers(rt, time);
             }
@@ -1465,12 +1715,82 @@ export function buildOceanZones(
         }
       }
 
+      // Gather active virtual lights (hoisted static + mounted GLB hero lights) and bind
+      // the top 3 strongest/closest directly into the fixed 3-light pool on `root`.
+      let candCount = 0;
+
+      for (let i = 0; i < hoistedLights.length && candCount < _lightCandidates.length; i++) {
+        const hl = hoistedLights[i];
+        if (!_activeZoneIds.has(hl.chunkId)) continue;
+        if (!isLocalVisibleChain(hl.anchor, hl.chunkGroup)) continue;
+        hl.anchor.updateWorldMatrix(true, false);
+        hl.anchor.getWorldPosition(_lightWorldPos);
+        const intensity = hl.isDynamic && hl.sourceLight ? hl.sourceLight.intensity : hl.baseIntensity;
+        if (intensity <= 0.05) continue;
+        const distSq = _lightWorldPos.distanceToSquared(camPos);
+        if (distSq > 95 * 95) continue;
+        const c = _lightCandidates[candCount++];
+        c.x = _lightWorldPos.x;
+        c.y = _lightWorldPos.y;
+        c.z = _lightWorldPos.z;
+        c.color = hl.color;
+        c.distance = hl.distance;
+        c.decay = hl.decay;
+        c.intensity = intensity;
+        c.score = intensity / (1 + distSq * 0.012);
+      }
+
+      for (let i = 0; i < virtualHeroLights.length && candCount < _lightCandidates.length; i++) {
+        const vl = virtualHeroLights[i];
+        const wm = vl.slot.mountedMesh;
+        if (!wm) continue;
+        wm.updateWorldMatrix(true, false);
+        _lightWorldPos.set(vl.localPos[0], vl.localPos[1], vl.localPos[2]);
+        wm.localToWorld(_lightWorldPos);
+        const distSq = _lightWorldPos.distanceToSquared(camPos);
+        if (distSq > 95 * 95) continue;
+        const c = _lightCandidates[candCount++];
+        c.x = _lightWorldPos.x;
+        c.y = _lightWorldPos.y;
+        c.z = _lightWorldPos.z;
+        c.color = vl.color;
+        c.distance = vl.distance;
+        c.decay = vl.decay;
+        c.intensity = vl.intensity;
+        c.score = (vl.intensity * 1.15) / (1 + distSq * 0.012);
+      }
+
+      // Simple top-3 selection without sorting or allocating arrays
+      for (let slotIdx = 0; slotIdx < ACTIVE_LIGHT_POOL_SIZE; slotIdx++) {
+        let bestIdx = -1;
+        let bestScore = 0;
+        for (let i = 0; i < candCount; i++) {
+          if (_lightCandidates[i].score > bestScore) {
+            bestScore = _lightCandidates[i].score;
+            bestIdx = i;
+          }
+        }
+        const pt = activeLightPool[slotIdx];
+        if (bestIdx === -1) {
+          pt.intensity = 0;
+        } else {
+          const b = _lightCandidates[bestIdx];
+          pt.position.set(b.x, b.y, b.z);
+          pt.color.setHex(b.color);
+          pt.distance = b.distance;
+          pt.decay = b.decay;
+          pt.intensity = b.intensity;
+          b.score = -1;
+        }
+      }
+
       if (exitedAny) {
         modelManager.syncActiveZones(_activeZoneIds);
       }
     },
     dispose: () => {
       disposed = true;
+      pendingMountQueue.length = 0;
       chunkRuntimes.forEach((rt) => unmountChunkGlbs(rt));
       modelManager.dispose();
 

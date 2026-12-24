@@ -20,7 +20,9 @@ import {
   createMarineSnow,
   createOceanAtmosphereDome,
   createWaterSurface,
+  preloadBackdropPlate,
 } from '../scene/environment';
+import { ModelKey } from '../scene/modelLoader';
 import { getRegisteredReticles } from '../scene/reticleBridge';
 import { createOceanUniforms, UnderwaterLensShader } from '../scene/shaders';
 import { createProceduralTextures } from '../scene/textures';
@@ -59,6 +61,7 @@ export function DiveScene() {
   const setResolvedQuality = useDiveStore((s) => s.setResolvedQuality);
   const setSceneReady = useDiveStore((s) => s.setSceneReady);
   const setLoadProgress = useDiveStore((s) => s.setLoadProgress);
+  const setLoadStatus = useDiveStore((s) => s.setLoadStatus);
 
   useEffect(() => {
     const container = mountRef.current;
@@ -76,7 +79,7 @@ export function DiveScene() {
 
     const isMobile = /iPhone|iPad|iPod|Android/i.test(navigator.userAgent);
     const dprCap =
-      isSoftwareGl || resolvedQuality === 'low' ? 1 : isMobile ? 1.5 : 2;
+      isSoftwareGl || resolvedQuality === 'low' ? 1 : isMobile ? 1.25 : 1.5;
 
     const renderer = new THREE.WebGLRenderer({
       antialias: !isSoftwareGl && resolvedQuality !== 'low',
@@ -101,7 +104,8 @@ export function DiveScene() {
     };
     canvasEl.addEventListener('webglcontextlost', handleContextLost);
 
-    setLoadProgress(25);
+    setLoadStatus('INITIALIZING WEBGL');
+    setLoadProgress(12);
 
     const scene = new THREE.Scene();
     const fogColor = new THREE.Color('#2779a7');
@@ -131,7 +135,8 @@ export function DiveScene() {
     const hemiFill = new THREE.HemisphereLight(0x37b6de, 0x03263f, 1.2);
     scene.add(hemiFill);
 
-    setLoadProgress(50);
+    setLoadStatus('GENERATING TEXTURES');
+    setLoadProgress(22);
 
     const maxAniso = renderer.capabilities.getMaxAnisotropy();
     const textures = createProceduralTextures(maxAniso);
@@ -171,7 +176,8 @@ export function DiveScene() {
     scene.add(headlamp.coneMesh);
     headlamp.spotLight.target = headlamp.target;
 
-    setLoadProgress(75);
+    setLoadStatus('BUILDING OCEAN ZONES');
+    setLoadProgress(32);
 
     const oceanZones = buildOceanZones(textures, uniforms, resolvedQuality, maxAniso);
     scene.add(oceanZones.root);
@@ -192,16 +198,17 @@ export function DiveScene() {
       const w = container.clientWidth || window.innerWidth;
       const h = container.clientHeight || window.innerHeight;
       composer.addPass(new RenderPass(scene, camera));
-      // Cap bloom buffer resolution to max 512x288 (1/4 resolution) for optimal GPU fillrate & 60fps
-      const bloomW = Math.min(512, Math.max(128, Math.floor(w * 0.25)));
-      const bloomH = Math.min(288, Math.max(72, Math.floor(h * 0.25)));
+      // Cap bloom buffer resolution to max 512x288 (1/4 resolution) for rich glow & smooth GPU fillrate
+      const bloomW = Math.min(512, Math.max(160, Math.floor(w * 0.28)));
+      const bloomH = Math.min(288, Math.max(90, Math.floor(h * 0.28)));
       bloomPass = new UnrealBloomPass(
         new THREE.Vector2(bloomW, bloomH),
+        resolvedQuality === 'medium' ? 0.48 : 0.56,
         resolvedQuality === 'medium' ? 0.42 : 0.52,
-        resolvedQuality === 'medium' ? 0.38 : 0.48,
-        0.62
+        0.58
       );
       composer.addPass(bloomPass);
+      composer.setPixelRatio(Math.min(window.devicePixelRatio || 1, dprCap));
 
       lensPass = new ShaderPass(UnderwaterLensShader);
       lensPass.uniforms.tLensDirt.value = textures.lensDirt;
@@ -209,19 +216,110 @@ export function DiveScene() {
     }
 
     if (!isSoftwareGl) {
+      setLoadStatus('COMPILING SHADERS');
       renderer.compile(scene, camera);
     }
 
-    setLoadProgress(100);
-    setSceneReady(true);
+    setLoadProgress(38);
 
-    // Warm up Stop 1 (Green sea turtle & sunlit heroes) immediately so initial descent flight is instant
-    oceanZones.preloadForStop(1);
+    // Game-style staged asset preloading: load opening backdrops, all Sunlit 3D GLB models
+    // (Stops 0–3), and Twilight hero models (Stops 4–6, desktop/medium/high) BEFORE unlocking
+    // the title gate so diving in feels smooth and stutter-free, with a safety timeout so slow
+    // networks never hang indefinitely.
+    let loaderCancelled = false;
+    const withTimeout = (promise: Promise<void>, ms: number) =>
+      Promise.race([
+        promise,
+        new Promise<void>((resolve) => window.setTimeout(resolve, ms)),
+      ]);
 
-    // Warm up upcoming stop GLBs during the 3.4s camera transit so arrival has zero frame drop
+    const runPreloadSequence = async () => {
+      if (isSoftwareGl) {
+        setLoadProgress(100);
+        setLoadStatus('READY TO DIVE');
+        setSceneReady(true);
+        return;
+      }
+
+      // Stage 1: Opening backdrop plates (38% → 48%)
+      setLoadStatus('LOADING ATMOSPHERE');
+      const plates = [
+        '/assets/descent/title-surface.jpg',
+        '/assets/descent/zone-sunlit.jpg',
+        '/assets/descent/zone-twilight.jpg',
+      ];
+      let platesDone = 0;
+      await withTimeout(
+        Promise.all(
+          plates.map(async (url) => {
+            await preloadBackdropPlate(url);
+            platesDone += 1;
+            if (!loaderCancelled) {
+              setLoadProgress(38 + Math.round((platesDone / plates.length) * 10));
+            }
+          })
+        ).then(() => undefined),
+        4500
+      );
+      if (loaderCancelled) return;
+
+      // Stage 2: All 4 Sunlit hero & ambient GLBs — covers Stops 0, 1, 2 & 3 (~5.8 MB, 48% → 80%)
+      setLoadStatus('LOADING SUNLIT MODELS');
+      const sunlitKeys: ModelKey[] = [
+        'green-sea-turtle',
+        'giant-manta-ray',
+        'humpback-whale',
+        'whale-shark',
+      ];
+      await withTimeout(
+        oceanZones.preloadModels(sunlitKeys, (fraction) => {
+          if (!loaderCancelled) {
+            setLoadProgress(48 + Math.round(fraction * 32));
+          }
+        }),
+        9500
+      );
+      if (loaderCancelled) return;
+
+      // Pre-mount Sunlit hero GLBs directly behind the loader so frame 1 of the dive has zero hitch
+      oceanZones.mountZoneImmediate('sunlit');
+
+      // Stage 3: Key Twilight hero GLBs — covers Stops 4, 5 & 6 (~5.0 MB, 80% → 96%)
+      // Skipped on 'low' tier so low-end/mobile devices still open rapidly.
+      if (resolvedQuality !== 'low') {
+        setLoadStatus('WARMING TWILIGHT ZONE');
+        const twilightKeys: ModelKey[] = [
+          'lions-mane-jellyfish',
+          'moon-jellyfish',
+          'giant-squid',
+        ];
+        await withTimeout(
+          oceanZones.preloadModels(twilightKeys, (fraction) => {
+            if (!loaderCancelled) {
+              setLoadProgress(80 + Math.round(fraction * 16));
+            }
+          }),
+          9000
+        );
+        if (loaderCancelled) return;
+      }
+
+      setLoadStatus('READY TO DIVE');
+      setLoadProgress(100);
+      setSceneReady(true);
+    };
+
+    void runPreloadSequence();
+
+    // Preload next stop's zone models once settled on a stop (zero network/parse contention during flight!)
     const unsubFlight = useDiveStore.subscribe((state, prevState) => {
-      if (state.isTraveling && state.flightToIndex !== prevState.flightToIndex) {
-        oceanZones.preloadForStop(state.flightToIndex);
+      if (!state.isTraveling && prevState.isTraveling) {
+        const nextStopIdx = Math.min(FILM_STOPS.length - 1, state.sectionIndex + 1);
+        const curStop = FILM_STOPS[state.sectionIndex];
+        const nextStop = FILM_STOPS[nextStopIdx];
+        if (nextStop && curStop && nextStop.zoneId !== curStop.zoneId) {
+          oceanZones.preloadForStop(nextStopIdx);
+        }
       }
     });
 
@@ -243,15 +341,18 @@ export function DiveScene() {
     const getVisibleClickables = () =>
       oceanZones.clickables.filter((obj) => isObjectEffectivelyVisible(obj));
 
+    let cachedRect = canvasEl.getBoundingClientRect();
+
     const onPointerMove = (e: PointerEvent) => {
-      const rect = canvasEl.getBoundingClientRect();
-      pointerNDC.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
-      pointerNDC.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+      const rw = cachedRect.width || 1;
+      const rh = cachedRect.height || 1;
+      pointerNDC.x = ((e.clientX - cachedRect.left) / rw) * 2 - 1;
+      pointerNDC.y = -((e.clientY - cachedRect.top) / rh) * 2 + 1;
       pointerActive = true;
 
-      // Throttle hover cursor & label feedback to 20Hz
+      // Skip hover raycasts during camera flight and throttle to ~8Hz when settled
       const now = performance.now();
-      if (now - lastHoverCheck > 50) {
+      if (now - lastHoverCheck > 120 && !useDiveStore.getState().isTraveling) {
         lastHoverCheck = now;
         const visibleTargets = getVisibleClickables();
         if (visibleTargets.length === 0) {
@@ -278,10 +379,11 @@ export function DiveScene() {
     };
 
     const onPointerDown = (e: PointerEvent) => {
-      const rect = canvasEl.getBoundingClientRect();
+      const rw = cachedRect.width || 1;
+      const rh = cachedRect.height || 1;
       const clickNDC = new THREE.Vector2(
-        ((e.clientX - rect.left) / rect.width) * 2 - 1,
-        -((e.clientY - rect.top) / rect.height) * 2 + 1
+        ((e.clientX - cachedRect.left) / rw) * 2 - 1,
+        -((e.clientY - cachedRect.top) / rh) * 2 + 1
       );
       pointerNDC.copy(clickNDC);
       pointerActive = true;
@@ -309,12 +411,14 @@ export function DiveScene() {
       renderer.setSize(w, h);
       if (composer) {
         composer.setSize(w, h);
+        composer.setPixelRatio(currentDpr);
       }
       if (bloomPass) {
-        const bw = Math.min(512, Math.max(128, Math.floor(w * 0.25)));
-        const bh = Math.min(288, Math.max(72, Math.floor(h * 0.25)));
+        const bw = Math.min(512, Math.max(160, Math.floor(w * 0.28)));
+        const bh = Math.min(288, Math.max(90, Math.floor(h * 0.28)));
         bloomPass.resolution.set(bw, bh);
       }
+      cachedRect = canvasEl.getBoundingClientRect();
     };
     window.addEventListener('resize', onResize);
 
@@ -424,12 +528,12 @@ export function DiveScene() {
       if (bloomPass) {
         const darkFactor = THREE.MathUtils.clamp((depth - 120) / 900, 0, 1);
         const finaleBoost = THREE.MathUtils.clamp((depth - 10400) / 535, 0, 1) * 0.14;
-        bloomPass.strength = THREE.MathUtils.lerp(0.32, 0.74, darkFactor) + finaleBoost;
+        bloomPass.strength = THREE.MathUtils.lerp(0.36, 0.78, darkFactor) + finaleBoost;
       }
 
-      // Scale sunlight & ambient fill with depth (keep gentle navy floor so abyssal silhouettes stay legible)
-      sunKey.intensity = 2.4 * sunNorm;
-      hemiFill.intensity = 0.22 + 1.05 * sunNorm;
+      // Scale sunlight & ambient fill with depth (keep rich ocean floor light so silhouettes & relief pop)
+      sunKey.intensity = 2.55 * sunNorm;
+      hemiFill.intensity = 0.28 + 1.15 * sunNorm;
 
       // Camera target vertical coordinate — direct live tracking during curved flight
       const desiredY = !state.diveStarted && depth < 1 ? 2.6 : depthToWorldY(depth);
@@ -575,7 +679,6 @@ export function DiveScene() {
       const activeReticles = getRegisteredReticles();
       if (activeReticles.size > 0) {
         camera.updateMatrixWorld();
-        oceanZones.root.updateMatrixWorld(true);
         const vw = container?.clientWidth || window.innerWidth;
         const vh = container?.clientHeight || window.innerHeight;
         activeReticles.forEach((el, creatureId) => {
@@ -585,6 +688,7 @@ export function DiveScene() {
             el.style.pointerEvents = 'none';
             return;
           }
+          anchor.updateWorldMatrix(true, false);
           anchor.getWorldPosition(_reticlePos);
           _reticlePos.project(camera);
           if (_reticlePos.z < -1 || _reticlePos.z > 1) {
@@ -609,7 +713,8 @@ export function DiveScene() {
         depth,
         pointerNDC,
         pointerSpeed,
-        pointerActive
+        pointerActive,
+        currentDpr
       );
 
       // Project cursor onto Challenger Deep floor for finale bioluminescent ripples
@@ -638,13 +743,14 @@ export function DiveScene() {
         renderer.render(scene, camera);
       }
 
-      // Adaptive DPR downscaling when sustained frame time stays heavy in auto mode
-      if (qualitySetting === 'auto' && !isSoftwareGl && currentDpr > 1.0) {
+      // Adaptive performance governor in auto mode: gently step down DPR if sustained frame times dip
+      // while preserving full ocean lighting and bloom glow.
+      if (qualitySetting === 'auto' && !isSoftwareGl && state.sceneReady) {
         perfFrameCount++;
         perfFrameSumMs += rawDt * 1000;
-        if (perfFrameCount >= 90) {
+        if (perfFrameCount >= 45) {
           const avgMs = perfFrameSumMs / perfFrameCount;
-          if (avgMs > 28) {
+          if (avgMs > 24 && currentDpr > 1.0) {
             currentDpr = Math.max(1.0, +(currentDpr - 0.25).toFixed(2));
             renderer.setPixelRatio(currentDpr);
             if (composer) {
@@ -667,6 +773,7 @@ export function DiveScene() {
 
     return () => {
       disposed = true;
+      loaderCancelled = true;
       unsubFlight();
       cancelAnimationFrame(frameId);
       clearTimeout(frameId);
@@ -694,7 +801,7 @@ export function DiveScene() {
       if (composer) composer.dispose();
       renderer.dispose();
     };
-  }, [qualitySetting, setLoadProgress, setResolvedQuality, setSceneReady]);
+  }, [qualitySetting, setLoadProgress, setLoadStatus, setResolvedQuality, setSceneReady]);
 
   return (
     <div

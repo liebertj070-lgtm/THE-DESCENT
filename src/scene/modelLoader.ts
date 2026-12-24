@@ -195,7 +195,10 @@ function disposeMaterialTextures(mat: THREE.Material) {
 
 export interface ZoneModelManager {
   acquireModel: (zoneId: string, key: ModelKey) => Promise<NormalizedModelAsset | null>;
-  preloadModel: (key: ModelKey) => Promise<NormalizedModelAsset | null>;
+  preloadModel: (
+    key: ModelKey,
+    onByteProgress?: (ratio: number) => void
+  ) => Promise<NormalizedModelAsset | null>;
   syncActiveZones: (activeZoneIds: Set<string>) => void;
   getLoadedMap: () => ReadonlyMap<ModelKey, 'loading' | 'glb' | 'fallback'>;
   dispose: () => void;
@@ -215,10 +218,10 @@ export function createZoneModelManager(
   const inflight = new Map<ModelKey, Promise<NormalizedModelAsset | null>>();
   const modelZones = new Map<ModelKey, Set<string>>();
   const status = new Map<ModelKey, 'loading' | 'glb' | 'fallback'>();
-  // Smart retention buffer: keep the 4 most recently requested/preloaded models
-  // in memory so reverse-scroll or rapid zone transitions never cause re-download or GC hitches
+  // Smart retention buffer: keep up to 8 recently requested/preloaded models
+  // in memory so preloaded Sunlit + Twilight heroes stay instant with zero re-download
   const recentUsedKeys: ModelKey[] = [];
-  const MAX_RETAIN_MODELS = 4;
+  const MAX_RETAIN_MODELS = 8;
   let disposed = false;
 
   const markKeyUsed = (key: ModelKey) => {
@@ -242,11 +245,34 @@ export function createZoneModelManager(
     }
   };
 
-  const loadNormalized = (key: ModelKey): Promise<NormalizedModelAsset | null> => {
+  const progressListeners = new Map<ModelKey, Set<(ratio: number) => void>>();
+  const notifyProgress = (key: ModelKey, ratio: number) => {
+    const clamped = Math.max(0, Math.min(1, ratio));
+    const set = progressListeners.get(key);
+    if (!set) return;
+    set.forEach((cb) => cb(clamped));
+  };
+
+  const loadNormalized = (
+    key: ModelKey,
+    onByteProgress?: (ratio: number) => void
+  ): Promise<NormalizedModelAsset | null> => {
     if (disposed) return Promise.resolve(null);
     markKeyUsed(key);
     const existing = cache.get(key);
-    if (existing) return Promise.resolve(existing);
+    if (existing) {
+      onByteProgress?.(1);
+      return Promise.resolve(existing);
+    }
+
+    if (onByteProgress) {
+      let set = progressListeners.get(key);
+      if (!set) {
+        set = new Set();
+        progressListeners.set(key, set);
+      }
+      set.add(onByteProgress);
+    }
 
     const pending = inflight.get(key);
     if (pending) return pending;
@@ -369,12 +395,21 @@ export function createZoneModelManager(
           };
           cache.set(key, asset);
           status.set(key, 'glb');
+          notifyProgress(key, 1);
+          progressListeners.delete(key);
           resolve(asset);
         },
-        undefined,
+        (evt) => {
+          if (evt.lengthComputable && evt.total > 0) {
+            // Reserve final 10% for GLB parsing & GPU normalization
+            notifyProgress(key, (evt.loaded / evt.total) * 0.9);
+          }
+        },
         () => {
           inflight.delete(key);
           status.set(key, 'fallback');
+          notifyProgress(key, 1);
+          progressListeners.delete(key);
           resolve(null);
         }
       );
@@ -395,8 +430,8 @@ export function createZoneModelManager(
       return loadNormalized(key);
     },
 
-    preloadModel: (key) => {
-      return loadNormalized(key);
+    preloadModel: (key, onByteProgress) => {
+      return loadNormalized(key, onByteProgress);
     },
 
     syncActiveZones: (activeZoneIds) => {

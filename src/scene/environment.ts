@@ -13,7 +13,7 @@ export function createWaterSurface(uniforms: OceanUniforms): WaterSurfaceHandle 
   const group = new THREE.Group();
 
   // Animated wave surface at Y = 0 (Snell's window from below, sun glint from above)
-  const geo = new THREE.PlaneGeometry(340, 340, 96, 96);
+  const geo = new THREE.PlaneGeometry(340, 340, 48, 48);
   geo.rotateX(-Math.PI / 2);
 
   const waterMat = new THREE.ShaderMaterial({
@@ -180,6 +180,27 @@ function loadBackdropTexture(url: string, onReady: (tex: THREE.Texture) => void)
   );
 }
 
+export function preloadBackdropPlate(url: string): Promise<void> {
+  if (_plateCache.has(url)) return Promise.resolve();
+  return new Promise((resolve) => {
+    const loader = new THREE.TextureLoader();
+    loader.load(
+      url,
+      (tex) => {
+        tex.colorSpace = THREE.SRGBColorSpace;
+        tex.minFilter = THREE.LinearFilter;
+        tex.magFilter = THREE.LinearFilter;
+        tex.wrapS = THREE.ClampToEdgeWrapping;
+        tex.wrapT = THREE.ClampToEdgeWrapping;
+        _plateCache.set(url, tex);
+        resolve();
+      },
+      undefined,
+      () => resolve()
+    );
+  });
+}
+
 /**
  * Full-scene ocean depth-gradient dome with a GPU-blurred, low-opacity zone plate
  * cross-fade underneath the 3D scene. Keeps EffectComposer + bloom 100% opaque while
@@ -224,19 +245,15 @@ export function createOceanAtmosphereDome(uniforms: OceanUniforms): OceanAtmosph
       uniform float uPlateOpacity;
       varying vec3 vDir;
 
-      // Soft multi-tap blur so zone-*.jpg contributes pure mood/atmosphere, never sharp duplicate silhouettes
+      // Soft 5-tap cross blur so zone-*.jpg contributes pure mood/atmosphere with minimal texture bandwidth
       vec3 sampleBlurred(sampler2D tex, vec2 uv) {
         vec3 acc = vec3(0.0);
         float r = 0.055;
-        acc += texture2D(tex, clamp(uv, 0.02, 0.98)).rgb * 0.20;
-        acc += texture2D(tex, clamp(uv + vec2( r,  0.0), 0.02, 0.98)).rgb * 0.11;
-        acc += texture2D(tex, clamp(uv + vec2(-r,  0.0), 0.02, 0.98)).rgb * 0.11;
-        acc += texture2D(tex, clamp(uv + vec2( 0.0,  r * 1.4), 0.02, 0.98)).rgb * 0.11;
-        acc += texture2D(tex, clamp(uv + vec2( 0.0, -r * 1.4), 0.02, 0.98)).rgb * 0.11;
-        acc += texture2D(tex, clamp(uv + vec2( r * 0.85,  r * 1.1), 0.02, 0.98)).rgb * 0.09;
-        acc += texture2D(tex, clamp(uv + vec2(-r * 0.85,  r * 1.1), 0.02, 0.98)).rgb * 0.09;
-        acc += texture2D(tex, clamp(uv + vec2( r * 0.85, -r * 1.1), 0.02, 0.98)).rgb * 0.09;
-        acc += texture2D(tex, clamp(uv + vec2(-r * 0.85, -r * 1.1), 0.02, 0.98)).rgb * 0.09;
+        acc += texture2D(tex, clamp(uv, 0.02, 0.98)).rgb * 0.28;
+        acc += texture2D(tex, clamp(uv + vec2( r,  r * 0.8), 0.02, 0.98)).rgb * 0.18;
+        acc += texture2D(tex, clamp(uv + vec2(-r,  r * 0.8), 0.02, 0.98)).rgb * 0.18;
+        acc += texture2D(tex, clamp(uv + vec2( r, -r * 0.8), 0.02, 0.98)).rgb * 0.18;
+        acc += texture2D(tex, clamp(uv + vec2(-r, -r * 0.8), 0.02, 0.98)).rgb * 0.18;
         return acc;
       }
 
@@ -316,8 +333,9 @@ export function createOceanAtmosphereDome(uniforms: OceanUniforms): OceanAtmosph
         // Subtle forward-hemisphere UV mapping for low-opacity blurred zone-*.jpg plates
         vec2 plateUv = vec2(vDir.x * 0.62 + 0.5, vDir.y * 0.82 + 0.5);
         vec3 pA = sampleBlurred(uPlateA, plateUv);
-        vec3 pB = sampleBlurred(uPlateB, plateUv);
-        vec3 plateCol = mix(pA, pB, uPlateBlend);
+        vec3 plateCol = uPlateBlend > 0.002
+          ? mix(pA, sampleBlurred(uPlateB, plateUv), uPlateBlend)
+          : pA;
 
         // Tint plate softly into ocean column luminance so it feels submerged underneath 3D space
         float plateLum = dot(plateCol, vec3(0.299, 0.587, 0.114));
@@ -1576,7 +1594,8 @@ export interface CursorBubbleWakeHandle {
     depth: number,
     pointerNDC: THREE.Vector2,
     pointerSpeed: number,
-    pointerActive: boolean
+    pointerActive: boolean,
+    pixelRatio?: number
   ) => void;
   dispose: () => void;
 }
@@ -1585,7 +1604,7 @@ export function createCursorBubbleWake(
   uniforms: OceanUniforms
 ): CursorBubbleWakeHandle {
   const group = new THREE.Group();
-  const count = 160;
+  const count = 640;
 
   const geo = new THREE.BufferGeometry();
   const positions = new Float32Array(count * 3);
@@ -1593,14 +1612,14 @@ export function createCursorBubbleWake(
   // aData: [life (0..maxLife), maxLife, baseSize, seed]
   const aData = new Float32Array(count * 4);
 
-  // Initialize all particles as inactive below camera view
+  // Initialize all particles inactive below camera view
   for (let i = 0; i < count; i++) {
     positions[i * 3] = 0;
     positions[i * 3 + 1] = -9999;
     positions[i * 3 + 2] = 0;
     aData[i * 4] = 0;
     aData[i * 4 + 1] = 1.0;
-    aData[i * 4 + 2] = 1.0;
+    aData[i * 4 + 2] = 0.5;
     aData[i * 4 + 3] = Math.random();
   }
 
@@ -1613,79 +1632,106 @@ export function createCursorBubbleWake(
     uniforms: {
       uTime: uniforms.uTime,
       uDepth: uniforms.uDepth,
-      uAbsorptionRGB: uniforms.uAbsorptionRGB,
-      uSunIntensity: uniforms.uSunIntensity,
+      uPixelRatio: { value: 1.0 },
     },
     transparent: true,
     depthWrite: false,
-    blending: THREE.AdditiveBlending,
+    depthTest: false,
+    blending: THREE.NormalBlending,
     vertexShader: `
       attribute vec4 aData; // life, maxLife, baseSize, seed
-      uniform float uDepth;
-      varying float vLifeNorm;
+      uniform float uTime;
+      uniform float uPixelRatio;
+      varying float vAge;
+      varying float vAlphaEnv;
       varying float vSeed;
 
       void main() {
-        vLifeNorm = clamp(aData.x / max(aData.y, 0.001), 0.0, 1.0);
+        float lifeFrac = clamp(aData.x / max(aData.y, 0.001), 0.0, 1.0); // 1 -> 0
+        vAge = 1.0 - lifeFrac; // 0 -> 1
         vSeed = aData.w;
 
-        vec4 mv = modelViewMatrix * vec4(position, 1.0);
+        // Quick crisp birth, gentle lingering fade as bubbles rise and dissolve
+        float fadeIn = smoothstep(0.0, 0.09, vAge);
+        float fadeOut = smoothstep(0.0, 0.42, lifeFrac);
+        vAlphaEnv = fadeIn * fadeOut;
+
+        // Subtle real-bubble lateral zigzag wobble in rising column
+        vec3 p = position;
+        float wobbleAmp = 0.018 * (0.35 + vAge * 0.85);
+        p.x += sin(uTime * (5.5 + vSeed * 4.5) + vSeed * 42.0) * wobbleAmp;
+        p.z += cos(uTime * (4.8 + vSeed * 3.8) + vSeed * 27.0) * wobbleAmp * 0.6;
+
+        vec4 mv = modelViewMatrix * vec4(p, 1.0);
         float dist = max(-mv.z, 0.1);
 
-        // Size expands slightly as bubble ascends and depressurizes, then gently fades
-        float expand = 1.0 + (1.0 - vLifeNorm) * 0.45;
-        float pSize = (aData.z * expand * 42.0) / dist;
-        gl_PointSize = clamp(pSize * vLifeNorm, 2.0, 52.0);
+        // Micro-bubble expansion slightly with ascent, DPR-scaled for identical crisp CSS size
+        float expand = 0.88 + vAge * 0.34;
+        float cssSize = (aData.z * expand * 26.0) / dist;
+        gl_PointSize = clamp(cssSize * uPixelRatio, 2.5 * uPixelRatio, 15.0 * uPixelRatio);
         gl_Position = projectionMatrix * mv;
       }
     `,
     fragmentShader: `
       uniform float uDepth;
-      uniform vec3 uAbsorptionRGB;
-      uniform float uSunIntensity;
-      varying float vLifeNorm;
+      varying float vAge;
+      varying float vAlphaEnv;
       varying float vSeed;
 
       void main() {
+        if (vAlphaEnv <= 0.005) discard;
         vec2 p = gl_PointCoord - 0.5;
         float r = length(p);
         if (r > 0.5) discard;
 
-        // Spherical bubble meniscus & refractive rim
-        float rim = smoothstep(0.48, 0.28, r) * smoothstep(0.08, 0.36, r);
-        float core = smoothstep(0.24, 0.0, r) * 0.55;
-        float bubbleShine = rim + core;
+        // Real ocean air micro-bubble optics:
+        // crisp refractive outer meniscus + translucent inner cavity + sharp specular glint
+        float outerEdge = smoothstep(0.5, 0.34, r);
+        float rim = smoothstep(0.22, 0.40, r) * outerEdge;
+        float cavity = (1.0 - smoothstep(0.0, 0.38, r)) * 0.22;
+        float glint = smoothstep(0.14, 0.0, length(p - vec2(-0.14, 0.15)));
+        float glint2 = smoothstep(0.10, 0.0, length(p - vec2(0.16, -0.17))) * 0.42;
 
-        // Luminous glint on top-right of bubble
-        float glint = smoothstep(0.12, 0.0, length(p - vec2(0.14, -0.14))) * 0.75;
-        float alpha = (bubbleShine + glint) * vLifeNorm;
-
-        // Color shifts seamlessly from silvery cyan caustic bubbles in shallow sunlit water
-        // to electric emerald/cyan bioluminescent particulate flashes in the abyss
         float tDeep = smoothstep(220.0, 1200.0, uDepth);
-        vec3 shallowColor = mix(vec3(0.55, 0.92, 1.0), vec3(0.92, 0.98, 1.0), glint);
-        vec3 bioColor = mix(vec3(0.15, 0.88, 1.0), vec3(0.22, 1.0, 0.72), vSeed);
-        vec3 finalColor = mix(shallowColor, bioColor, tDeep);
 
-        gl_FragColor = vec4(finalColor, alpha * 0.92);
+        // Sunlit: silvery-white micro-bubbles with subtle cool blue-teal refractive rim (readable on bright cyan!)
+        vec3 shallowRim = vec3(0.76, 0.94, 1.0);
+        vec3 shallowBase = vec3(0.14, 0.44, 0.62);
+        vec3 shallowCol = mix(shallowBase, shallowRim, clamp(rim * 1.15 + cavity * 0.5, 0.0, 1.0));
+        shallowCol = mix(shallowCol, vec3(1.0, 1.0, 1.0), clamp(glint * 0.95 + glint2 * 0.65, 0.0, 1.0));
+
+        // Deep: crisp translucent air bubbles + triggered cyan/emerald bioluminescent shimmer
+        vec3 bioTint = mix(vec3(0.24, 0.90, 1.0), vec3(0.32, 1.0, 0.80), vSeed);
+        vec3 deepCol = mix(bioTint * 0.65, vec3(0.88, 0.98, 1.0), clamp(rim * 0.75 + glint * 0.95, 0.0, 1.0));
+
+        vec3 finalCol = mix(shallowCol, deepCol, tDeep);
+        float alpha = (rim * 0.82 + cavity * 0.45 + glint * 0.95 + glint2 * 0.45) * vAlphaEnv;
+        alpha = clamp(alpha, 0.0, 0.92);
+
+        gl_FragColor = vec4(finalCol, alpha);
       }
     `,
   });
 
   const points = new THREE.Points(geo, mat);
   points.frustumCulled = false;
-  points.renderOrder = 10;
+  points.renderOrder = 12;
   group.add(points);
 
   let ringIndex = 0;
   const _spawnWorld = new THREE.Vector3();
-  const _camDir = new THREE.Vector3();
+  const _rayDir = new THREE.Vector3();
+  const _segNDC = new THREE.Vector2();
+  const _camRight = new THREE.Vector3();
+  const _camUp = new THREE.Vector3();
   const prevNDC = new THREE.Vector2();
   let hasPrev = false;
 
   return {
     group,
-    update: (time, dt, camera, depth, pointerNDC, pointerSpeed, pointerActive) => {
+    update: (_time, dt, camera, _depth, pointerNDC, _pointerSpeed, pointerActive, pixelRatio = 1) => {
+      mat.uniforms.uPixelRatio.value = pixelRatio;
+
       if (pointerActive) {
         if (!hasPrev) {
           prevNDC.copy(pointerNDC);
@@ -1694,42 +1740,76 @@ export function createCursorBubbleWake(
 
         const dX = pointerNDC.x - prevNDC.x;
         const dY = pointerNDC.y - prevNDC.y;
-        const speed = Math.hypot(dX, dY);
-        prevNDC.copy(pointerNDC);
+        const segLen = Math.hypot(dX, dY);
 
-        // Spawn bubbles if cursor is sweeping or thrashing through water
-        if (speed > 0.006) {
-          _spawnWorld.set(pointerNDC.x, pointerNDC.y, 0.5);
-          _spawnWorld.unproject(camera);
-          camera.getWorldDirection(_camDir);
-          _spawnWorld.copy(camera.position).addScaledVector(_spawnWorld.sub(camera.position).normalize(), 2.8);
+        // Emit aerated micro-bubbles continuously along the cursor sweep segment
+        if (segLen > 0.002) {
+          camera.updateMatrixWorld();
+          // Camera screen-space basis for perpendicular vortex scatter
+          _camRight.set(1, 0, 0).applyQuaternion(camera.quaternion);
+          _camUp.set(0, 1, 0).applyQuaternion(camera.quaternion);
+          const dirX = dX / segLen;
+          const dirY = dY / segLen;
+          const perpX = -dirY;
+          const perpY = dirX;
 
-          // Number of bubbles spawned scales with cursor speed
-          const spawnCount = Math.min(4, Math.max(1, Math.floor(speed * 110)));
+          // Dense fizzy stream scales smoothly from gentle ripples to rapid thrashing
+          const spawnCount = Math.min(28, Math.max(3, Math.floor(segLen * 240)));
+
           for (let s = 0; s < spawnCount; s++) {
             const idx = ringIndex;
             ringIndex = (ringIndex + 1) % count;
 
-            positions[idx * 3] = _spawnWorld.x + (Math.random() - 0.5) * 0.16;
-            positions[idx * 3 + 1] = _spawnWorld.y + (Math.random() - 0.5) * 0.16;
-            positions[idx * 3 + 2] = _spawnWorld.z + (Math.random() - 0.5) * 0.16;
+            const t = spawnCount > 1 ? s / (spawnCount - 1) : 1;
+            const jitter = (Math.random() - 0.5) * (0.04 + Math.min(0.14, segLen * 0.65));
+            const alongJitter = (Math.random() - 0.5) * 0.02;
 
-            // Velocity: pushed along cursor sweep + upward buoyant drift + eddy swirl
-            velocities[idx * 3] = dX * 8.0 + (Math.random() - 0.5) * 0.35;
-            velocities[idx * 3 + 1] = dY * 8.0 + 0.45 + Math.random() * 0.55; // buoyant lift!
-            velocities[idx * 3 + 2] = (Math.random() - 0.5) * 0.45;
+            _segNDC.set(
+              prevNDC.x + dX * t + perpX * jitter + dirX * alongJitter,
+              prevNDC.y + dY * t + perpY * jitter + dirY * alongJitter
+            );
 
-            const lifeSec = 0.55 + Math.random() * 0.85;
+            // Place bubbles at varied shallow depths (2.2m to 3.7m) in front of the lens
+            const planeDist = 2.2 + Math.random() * 1.5;
+            _rayDir.set(_segNDC.x, _segNDC.y, 0.5).unproject(camera).sub(camera.position).normalize();
+            _spawnWorld.copy(camera.position).addScaledVector(_rayDir, planeDist);
+
+            positions[idx * 3] = _spawnWorld.x;
+            positions[idx * 3 + 1] = _spawnWorld.y;
+            positions[idx * 3 + 2] = _spawnWorld.z;
+
+            // Hydrodynamic impulse: dragged slightly along sweep + thrown radially by eddy swirl + buoyancy
+            const swirlSide = (Math.random() - 0.5) * (0.85 + Math.min(2.6, segLen * 14));
+            const forwardPush = 0.25 + Math.random() * 0.45;
+            const vxScreen = dirX * forwardPush * Math.min(3.0, segLen * 18) + perpX * swirlSide;
+            const vyScreen = dirY * forwardPush * Math.min(3.0, segLen * 18) + perpY * swirlSide;
+            const buoy = 0.36 + Math.random() * 0.72; // crisp upward bubble drift
+
+            velocities[idx * 3] = _camRight.x * vxScreen + _camUp.x * vyScreen;
+            velocities[idx * 3 + 1] = _camRight.y * vxScreen + _camUp.y * vyScreen + buoy;
+            velocities[idx * 3 + 2] = _camRight.z * vxScreen + _camUp.z * vyScreen + (Math.random() - 0.5) * 0.35;
+
+            const isMicro = Math.random() < 0.78;
+            const lifeSec = isMicro
+              ? 0.65 + Math.random() * 1.05
+              : 0.95 + Math.random() * 1.35;
             aData[idx * 4] = lifeSec;
             aData[idx * 4 + 1] = lifeSec;
-            aData[idx * 4 + 2] = 0.7 + Math.random() * 1.1;
+            // Small, realistic ocean micro-bubbles (78% tiny fizzy specks, 22% fine aerated bubbles)
+            aData[idx * 4 + 2] = isMicro
+              ? 0.28 + Math.random() * 0.42
+              : 0.72 + Math.random() * 0.52;
             aData[idx * 4 + 3] = Math.random();
           }
         }
+
+        prevNDC.copy(pointerNDC);
+      } else {
+        hasPrev = false;
       }
 
-      // Physics update: buoyancy, viscous drag, lifetime
-      const dragFactor = Math.exp(-dt * 3.8);
+      // Physics update: viscous water drag + continuous buoyant lift
+      const dragFactor = Math.exp(-dt * 2.9);
       let anyAlive = false;
 
       for (let i = 0; i < count; i++) {
@@ -1738,7 +1818,7 @@ export function createCursorBubbleWake(
           aData[i * 4] = Math.max(0, aData[i * 4] - dt);
 
           velocities[i * 3] *= dragFactor;
-          velocities[i * 3 + 1] = velocities[i * 3 + 1] * dragFactor + dt * 0.28;
+          velocities[i * 3 + 1] = velocities[i * 3 + 1] * dragFactor + dt * 0.48;
           velocities[i * 3 + 2] *= dragFactor;
 
           positions[i * 3] += velocities[i * 3] * dt;

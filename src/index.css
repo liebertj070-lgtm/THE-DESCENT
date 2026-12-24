@@ -136,8 +136,7 @@
   background-image: url('/assets/descent/grain.png');
   background-repeat: repeat;
   background-size: 256px 256px;
-  opacity: 0.12;
-  mix-blend-mode: overlay;
+  opacity: 0.04;
 }
 
 /* Custom subtle pressure creak micro-jitter at extreme hadal depth */
@@ -366,48 +365,48 @@
   will-change: opacity, filter, transform;
 }
 
-/* Phase 5: Additive caustics.png drift (shallow zones) */
+/* Phase 5: GPU-composited caustics.png drift (shallow zones) — zero background-position repaints */
 @keyframes causticsDriftA {
-  0% { background-position: 0px 0px; }
-  100% { background-position: 512px 256px; }
+  0% { transform: translate3d(0px, 0px, 0); }
+  100% { transform: translate3d(-128px, -64px, 0); }
 }
 @keyframes causticsDriftB {
-  0% { background-position: 256px 0px; }
-  100% { background-position: -256px 384px; }
+  0% { transform: translate3d(-64px, 0px, 0); }
+  100% { transform: translate3d(64px, -96px, 0); }
 }
 
 .caustics-layer-a {
+  position: absolute;
+  inset: -140px;
   background-image: url('/assets/descent/caustics.png');
   background-repeat: repeat;
   background-size: 512px 512px;
-  mix-blend-mode: screen;
-  opacity: 0.72;
-  animation: causticsDriftA 28s linear infinite;
-  will-change: background-position;
+  opacity: 0.28;
+  animation: causticsDriftA 22s linear infinite alternate;
+  will-change: transform;
 }
 
 .caustics-layer-b {
+  position: absolute;
+  inset: -140px;
   background-image: url('/assets/descent/caustics.png');
   background-repeat: repeat;
   background-size: 384px 384px;
-  mix-blend-mode: screen;
-  opacity: 0.45;
-  animation: causticsDriftB 36s linear infinite;
-  will-change: background-position;
+  opacity: 0.19;
+  animation: causticsDriftB 28s linear infinite alternate;
+  will-change: transform;
 }
 
 /* Phase 5: Sweeping threat net-mesh.png overlay at vent / extreme pressure events */
 @keyframes threatMeshSweep {
   0% {
-    background-position: 0px 0px;
-    transform: translate3d(-12px, -8px, 0);
+    transform: translate3d(-18px, -12px, 0);
   }
   50% {
-    transform: translate3d(12px, 8px, 0);
+    transform: translate3d(18px, 12px, 0);
   }
   100% {
-    background-position: 240px 240px;
-    transform: translate3d(-12px, -8px, 0);
+    transform: translate3d(-18px, -12px, 0);
   }
 }
 
@@ -415,10 +414,9 @@
   background-image: url('/assets/descent/net-mesh.png');
   background-repeat: repeat;
   background-size: 280px 280px;
-  mix-blend-mode: screen;
-  opacity: 0.55;
+  opacity: 0.28;
   animation: threatMeshSweep 14s ease-in-out infinite;
-  will-change: transform, background-position;
+  will-change: transform;
 }
 
 /* Phase 5: Blurred foreground current bokeh drift */

@@ -28,6 +28,7 @@ interface DiveState {
   diveStartTime: number | null;
   sceneReady: boolean;
   loadProgress: number;
+  loadStatus: string;
 
   // Rendering & accessibility
   qualitySetting: QualityTier;
@@ -53,6 +54,7 @@ interface DiveState {
   // Actions
   setSceneReady: (ready: boolean) => void;
   setLoadProgress: (progress: number) => void;
+  setLoadStatus: (status: string) => void;
   startDive: () => void;
   setScrollProgress: (progress: number) => void;
   updateFlightTick: (
@@ -104,8 +106,9 @@ export const useDiveStore = create<DiveState>((set, get) => ({
   diveStartTime: null,
   sceneReady: false,
   loadProgress: 0,
+  loadStatus: 'INITIALIZING SCENE',
 
-  qualitySetting: 'high',
+  qualitySetting: 'auto',
   resolvedQuality: 'high',
 
   audioEnabled: true,
@@ -125,6 +128,7 @@ export const useDiveStore = create<DiveState>((set, get) => ({
 
   setSceneReady: (ready) => set({ sceneReady: ready }),
   setLoadProgress: (progress) => set({ loadProgress: progress }),
+  setLoadStatus: (status) => set({ loadStatus: status }),
   startDive: () =>
     set((state) => ({
       diveStarted: true,

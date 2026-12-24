@@ -185,10 +185,7 @@ const CurvedProgressRail = React.memo(function CurvedProgressRail({
           />
 
           {/* Moving triangle marker sliding bottom -> top */}
-          <g
-            transform={`translate(${markerPt.x}, ${markerPt.y})`}
-            className="transition-transform duration-150"
-          >
+          <g transform={`translate(${markerPt.x}, ${markerPt.y})`}>
             <polygon
               points="-12,0 -3,-5 -3,5"
               fill={threatActive ? '#E23B2E' : '#35C4E8'}

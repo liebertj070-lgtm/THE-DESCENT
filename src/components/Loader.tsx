@@ -49,17 +49,18 @@ function ScrambleLabel({ target, active, delayMs = 0 }: { target: string; active
 export function Loader({ onBeginDescent }: LoaderProps) {
   const sceneReady = useDiveStore((s) => s.sceneReady);
   const loadProgress = useDiveStore((s) => s.loadProgress);
+  const loadStatus = useDiveStore((s) => s.loadStatus);
   const diveStarted = useDiveStore((s) => s.diveStarted);
   const audioEnabled = useDiveStore((s) => s.audioEnabled);
   const setAudioEnabled = useDiveStore((s) => s.setAudioEnabled);
 
-  // Smooth visual dial progression so the circular tick dial and scramble labels play cleanly
+  // Smooth visual dial progression synced to real scene + asset preload milestones
   const [displayProgress, setDisplayProgress] = useState(0);
   const [loaderDismissed, setLoaderDismissed] = useState(false);
   const [exitingGate, setExitingGate] = useState(false);
 
   useEffect(() => {
-    const target = sceneReady ? 100 : Math.min(92, Math.max(8, loadProgress));
+    const target = sceneReady ? 100 : Math.min(97, Math.max(4, loadProgress));
     const interval = window.setInterval(() => {
       setDisplayProgress((prev) => {
         if (prev >= target) {
@@ -242,7 +243,7 @@ export function Loader({ onBeginDescent }: LoaderProps) {
                     ? '0.10 MPA'
                     : sceneReady
                       ? 'LOCKED'
-                      : 'SYNC';
+                      : 'PRELOAD';
             return (
               <div key={label} className="type-hud-label !text-[10px] flex items-center gap-3">
                 <span className="text-[#35C4E8] w-24">
@@ -335,8 +336,8 @@ export function Loader({ onBeginDescent }: LoaderProps) {
               {displayProgress}
               <span className="text-xl font-medium text-[#35C4E8] ml-0.5">%</span>
             </span>
-            <span className="type-hud-label !text-[10px] text-[#D9F2F7]/60 mt-1">
-              DEPTH COLUMN
+            <span className="type-hud-label !text-[9px] text-[#D9F2F7]/70 mt-1.5 max-w-[160px] text-center leading-tight tracking-[0.16em]">
+              {sceneReady ? 'DEPTH COLUMN' : loadStatus}
             </span>
           </div>
         </div>

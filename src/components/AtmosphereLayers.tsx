@@ -141,19 +141,34 @@ export function AtmosphereLayers() {
       targetY = (e.clientY / window.innerHeight - 0.5) * 38;
     };
 
+    let lastOp = -1;
+    let lastX = -999;
+    let lastY = -999;
+
     const tick = () => {
       curX += (targetX - curX) * 0.065;
       curY += (targetY - curY) * 0.065;
-      if (fgParallaxRef.current) {
-        fgParallaxRef.current.style.transform = `translate3d(${curX.toFixed(2)}px, ${curY.toFixed(2)}px, 0)`;
+      const moved = Math.abs(curX - lastX) > 0.08 || Math.abs(curY - lastY) > 0.08;
+      if (moved) {
+        lastX = curX;
+        lastY = curY;
+        if (fgParallaxRef.current) {
+          fgParallaxRef.current.style.transform = `translate3d(${curX.toFixed(1)}px, ${curY.toFixed(1)}px, 0)`;
+        }
+        if (causticsRef.current) {
+          causticsRef.current.style.transform = `translate3d(${(curX * 0.32).toFixed(1)}px, ${(curY * 0.25).toFixed(1)}px, 0)`;
+        }
       }
       if (causticsRef.current) {
-        causticsRef.current.style.transform = `translate3d(${(curX * 0.32).toFixed(2)}px, ${(curY * 0.25).toFixed(2)}px, 0)`;
         const curDepth = useDiveStore.getState().depth;
         const curQuality = useDiveStore.getState().resolvedQuality;
         const cOp =
           curQuality === 'low' ? 0 : Math.max(0, Math.min(1, 1 - curDepth / 210)) * 0.42;
-        causticsRef.current.style.opacity = cOp > 0.005 ? cOp.toFixed(3) : '0';
+        const rounded = cOp > 0.005 ? Math.round(cOp * 100) / 100 : 0;
+        if (rounded !== lastOp) {
+          lastOp = rounded;
+          causticsRef.current.style.opacity = String(rounded);
+        }
       }
       rafId = requestAnimationFrame(tick);
     };
@@ -239,20 +254,19 @@ export function AtmosphereLayers() {
         />
       )}
 
-      {/* Soft, dark, heavily blurred foreground silhouettes (fish, ray, jelly & particles) */}
+      {/* Soft foreground parallax silhouettes (GPU-only transform, zero live CSS blur filter over WebGL) */}
       {silhouettes.length > 0 && (
         <div ref={fgParallaxRef} className="absolute -inset-12 will-change-transform">
           {silhouettes.map((item, i) => (
             <div
               key={i}
-              className="current-orb-drift absolute"
+              className="current-orb-drift absolute will-change-transform"
               style={{
                 left: item.left,
                 top: item.top,
                 width: `${item.width}px`,
                 height: `${item.height}px`,
-                filter: `blur(${item.blur}px)`,
-                opacity: item.opacity,
+                opacity: item.opacity * 0.72,
                 animationDuration: item.duration,
                 animationDelay: item.delay,
               }}
