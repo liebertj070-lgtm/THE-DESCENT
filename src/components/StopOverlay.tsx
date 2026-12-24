@@ -4,6 +4,22 @@ import { useDiveStore } from '../store/useDiveStore';
 
 const SCRAMBLE_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789/+-';
 
+const NEXT_STOP_NAMES: Record<number, string> = {
+  0: 'GREEN SEA TURTLE · 46 M',
+  1: 'OCEANIC MANTA RAY · 118 M',
+  2: 'HUMPBACK WHALE · 165 M',
+  3: 'LANTERNFISH SWARM · 480 M',
+  4: "LION'S MANE JELLY · 740 M",
+  5: 'GIANT SQUID · 960 M',
+  6: 'HUMPBACK ANGLERFISH · 1,450 M',
+  7: 'VAMPIRE SQUID · 1,900 M',
+  8: 'GIANT SIPHONOPHORE · 2,220 M',
+  9: 'HYDROTHERMAL VENTS · 2,550 M',
+  10: 'ABYSSAL PLAINS & BONES · 5,200 M',
+  11: 'HADAL SNAILFISH · 8,150 M',
+  12: 'CHALLENGER DEEP · 10,935 M',
+};
+
 function ScrambleHeadlineWord({
   word,
   triggerKey,
@@ -40,7 +56,11 @@ function ScrambleHeadlineWord({
   return <span className={className}>{rendered}</span>;
 }
 
-export function StopOverlay() {
+interface StopOverlayProps {
+  onNextStop?: () => void;
+}
+
+export function StopOverlay({ onNextStop }: StopOverlayProps) {
   const diveStarted = useDiveStore((s) => s.diveStarted);
   const sectionIndex = useDiveStore((s) => s.sectionIndex);
   const isTraveling = useDiveStore((s) => s.isTraveling);
@@ -48,11 +68,12 @@ export function StopOverlay() {
   const selectedCreature = useDiveStore((s) => s.selectedCreature);
   const diveLogOpen = useDiveStore((s) => s.diveLogOpen);
   const sourcesOpen = useDiveStore((s) => s.sourcesOpen);
+  const shortcutsOpen = useDiveStore((s) => s.shortcutsOpen);
   const setDiveLogOpen = useDiveStore((s) => s.setDiveLogOpen);
 
   const [karaokeIdx, setKaraokeIdx] = useState(-1);
   const stop = FILM_STOPS[sectionIndex] ?? FILM_STOPS[0];
-  const anyPanelOpen = Boolean(selectedCreature || diveLogOpen || sourcesOpen);
+  const anyPanelOpen = Boolean(selectedCreature || diveLogOpen || sourcesOpen || shortcutsOpen);
   const bodyWords = stop.body.split(' ');
   const isFinale = stop.index === FILM_STOPS.length - 1;
 
@@ -176,15 +197,35 @@ export function StopOverlay() {
             : stop.body}
         </p>
 
-        {isFinale && !isTraveling && (
-          <div className="mt-5 pointer-events-auto stop-word-in" style={{ animationDelay: '460ms' }}>
+        {/* Direct Next-Stop Descent Button & Navigation Cue */}
+        {!isFinale && !isTraveling && onNextStop && (
+          <div
+            className="mt-5 flex flex-wrap items-center gap-3 pointer-events-auto stop-word-in"
+            style={{ animationDelay: '420ms' }}
+          >
             <button
               type="button"
-              onClick={() => setDiveLogOpen(true)}
-              className="chamfer-btn chamfer-btn-solid px-6 py-2.5 font-semibold cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#35C4E8]"
+              onClick={onNextStop}
+              className="chamfer-btn chamfer-btn-solid group inline-flex items-center gap-2.5 px-5 py-2.5 !text-[11px] sm:!text-[12px] font-bold tracking-[0.16em] uppercase cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#35C4E8] hover:shadow-[0_0_20px_rgba(53,196,232,0.35)] active:scale-[0.98] transition-all"
+              style={{
+                ['--ch-size' as string]: '8px',
+                ['--ch-bg' as string]: 'rgba(53, 196, 232, 0.16)',
+                ['--ch-border' as string]: '#35C4E8',
+                color: '#D9F2F7',
+              }}
+              title="Descend to next depth stop"
             >
-              Open Your Dive Log
+              <span>DESCEND TO {NEXT_STOP_NAMES[sectionIndex] ?? `NEXT DEPTH · ${stop.depth} M`}</span>
+              <span
+                className="text-[#35C4E8] group-hover:translate-y-0.5 transition-transform"
+                aria-hidden="true"
+              >
+                ↓
+              </span>
             </button>
+            <span className="type-hud-label !text-[9px] tracking-[0.14em] text-[#D9F2F7]/50 hidden sm:inline-block select-none">
+              or scroll / press [ ↓ ]
+            </span>
           </div>
         )}
       </div>

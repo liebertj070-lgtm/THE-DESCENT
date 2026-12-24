@@ -1,3 +1,4 @@
+import { HelpCircle } from 'lucide-react';
 import { MAX_DEPTH_METERS, OCEAN_ZONES } from '../data/descent';
 import { QualityTier, useDiveStore } from '../store/useDiveStore';
 import { IconChevron } from './Icons';
@@ -25,6 +26,8 @@ export function ControlDock({
   const setDiveLogOpen = useDiveStore((s) => s.setDiveLogOpen);
   const sourcesOpen = useDiveStore((s) => s.sourcesOpen);
   const setSourcesOpen = useDiveStore((s) => s.setSourcesOpen);
+  const shortcutsOpen = useDiveStore((s) => s.shortcutsOpen);
+  const setShortcutsOpen = useDiveStore((s) => s.setShortcutsOpen);
 
   if (!diveStarted) return null;
 
@@ -37,7 +40,7 @@ export function ControlDock({
   return (
     <nav
       aria-label="Primary dive controls"
-      className="fixed top-4 right-4 sm:top-6 sm:right-7 z-20 flex items-center justify-end gap-1 sm:gap-1.5 xl:gap-2 pointer-events-auto"
+      className="fixed top-[max(1rem,env(safe-area-inset-top,16px))] right-[max(1rem,env(safe-area-inset-right,16px))] sm:top-6 sm:right-7 z-20 flex items-center justify-end gap-1 sm:gap-1.5 xl:gap-2 pointer-events-auto"
     >
       {!hudCollapsed && (
         <>
@@ -105,6 +108,18 @@ export function ControlDock({
           )}
         </>
       )}
+
+      <button
+        type="button"
+        onClick={() => setShortcutsOpen(!shortcutsOpen)}
+        aria-label="Navigation and shortcuts guide"
+        className={`chamfer-btn p-1.5 shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#35C4E8] ${
+          shortcutsOpen ? 'chamfer-btn-active font-semibold' : ''
+        }`}
+        title="Pilot Guide & Shortcuts (?)"
+      >
+        <HelpCircle className="w-3.5 h-3.5" />
+      </button>
 
       <button
         type="button"

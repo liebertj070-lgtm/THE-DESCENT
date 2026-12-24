@@ -47,6 +47,7 @@ interface DiveState {
   // Panels
   diveLogOpen: boolean;
   sourcesOpen: boolean;
+  shortcutsOpen: boolean;
   ascending: boolean;
 
   // Actions
@@ -80,6 +81,7 @@ interface DiveState {
   setActiveEventId: (eventId: string | null) => void;
   setDiveLogOpen: (open: boolean) => void;
   setSourcesOpen: (open: boolean) => void;
+  setShortcutsOpen: (open: boolean) => void;
   setAscending: (ascending: boolean) => void;
 }
 
@@ -118,6 +120,7 @@ export const useDiveStore = create<DiveState>((set, get) => ({
 
   diveLogOpen: false,
   sourcesOpen: false,
+  shortcutsOpen: false,
   ascending: false,
 
   setSceneReady: (ready) => set({ sceneReady: ready }),
@@ -193,7 +196,8 @@ export const useDiveStore = create<DiveState>((set, get) => ({
     set({ pressureEqualize: Math.max(0, Math.min(1, value)) }),
 
   setActiveEventId: (activeEventId) => set({ activeEventId }),
-  setDiveLogOpen: (diveLogOpen) => set({ diveLogOpen, sourcesOpen: false }),
-  setSourcesOpen: (sourcesOpen) => set({ sourcesOpen, diveLogOpen: false }),
+  setDiveLogOpen: (diveLogOpen) => set({ diveLogOpen, sourcesOpen: false, shortcutsOpen: false }),
+  setSourcesOpen: (sourcesOpen) => set({ sourcesOpen, diveLogOpen: false, shortcutsOpen: false }),
+  setShortcutsOpen: (shortcutsOpen) => set({ shortcutsOpen, diveLogOpen: false, sourcesOpen: false }),
   setAscending: (ascending) => set({ ascending }),
 }));

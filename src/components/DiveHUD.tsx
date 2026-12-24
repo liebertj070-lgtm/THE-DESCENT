@@ -53,7 +53,7 @@ const TelemetryBar = React.memo(function TelemetryBar() {
 
   return (
     <div
-      className={`fixed bottom-4 sm:bottom-6 left-1/2 -translate-x-1/2 chamfer-panel px-2.5 sm:px-6 py-1.5 sm:py-2 transition-transform ${
+      className={`fixed bottom-[max(1rem,env(safe-area-inset-bottom,16px))] sm:bottom-6 left-1/2 -translate-x-1/2 chamfer-panel px-2.5 sm:px-6 py-1.5 sm:py-2 transition-transform ${
         threatActive ? 'chamfer-panel-threat' : ''
       } ${extremePressure ? 'pressure-creak-active' : ''}`}
       style={{ ['--ch-size' as string]: '9px' }}
@@ -341,7 +341,7 @@ export function DiveHUD({ onJumpToDepth }: DiveHUDProps) {
       </div>
 
       {/* TOP-LEFT: Wordmark + subtle active zone tag */}
-      <div className="fixed top-4 left-4 sm:top-6 sm:left-7 flex flex-col gap-0.5 sm:gap-1 max-w-[40vw] sm:max-w-none">
+      <div className="fixed top-[max(1rem,env(safe-area-inset-top,16px))] left-[max(1rem,env(safe-area-inset-left,16px))] sm:top-6 sm:left-7 flex flex-col gap-0.5 sm:gap-1 max-w-[40vw] sm:max-w-none">
         <div className="flex items-baseline gap-1 sm:gap-1.5 font-display uppercase tracking-[0.12em] sm:tracking-[0.14em] leading-none whitespace-nowrap">
           <span className="text-[13px] sm:text-lg font-extralight text-[#D9F2F7]/85">THE</span>
           <span
@@ -408,7 +408,7 @@ export function DiveHUD({ onJumpToDepth }: DiveHUDProps) {
       {!hudCollapsed && <ActiveEventMicroTag />}
 
       {/* BOTTOM-LEFT: Audio toggle with animated equalizer bars */}
-      <div className="fixed bottom-4 left-3 sm:bottom-6 sm:left-7 pointer-events-auto">
+      <div className="fixed bottom-[max(1rem,env(safe-area-inset-bottom,16px))] left-[max(0.75rem,env(safe-area-inset-left,12px))] sm:bottom-6 sm:left-7 pointer-events-auto">
         <button
           type="button"
           onClick={toggleAudio}
@@ -448,7 +448,7 @@ export function DiveHUD({ onJumpToDepth }: DiveHUDProps) {
       {!hudCollapsed && <TelemetryBar />}
 
       {/* BOTTOM-RIGHT: Discovery % (global collectible counter from sightings) */}
-      <div className="fixed bottom-4 right-3 sm:bottom-6 sm:right-7">
+      <div className="fixed bottom-[max(1rem,env(safe-area-inset-bottom,16px))] right-[max(0.75rem,env(safe-area-inset-right,12px))] sm:bottom-6 sm:right-7">
         <div
           className={`chamfer-panel px-2.5 sm:px-3.5 py-1.5 sm:py-2 text-right transition-colors ${
             mintFlash

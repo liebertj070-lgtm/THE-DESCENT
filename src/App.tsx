@@ -9,6 +9,7 @@ import { DiveLog } from './components/DiveLog';
 import { DiveScene } from './components/DiveScene';
 import { FieldNoteCard } from './components/FieldNoteCard';
 import { Loader } from './components/Loader';
+import { ShortcutsModal } from './components/ShortcutsModal';
 import { SourcesPanel } from './components/SourcesPanel';
 import { StopOverlay } from './components/StopOverlay';
 import { WarpTransition } from './components/WarpTransition';
@@ -216,21 +217,28 @@ export default function App() {
     flyToSection(0, 3.6);
   }, [flyToSection]);
 
+  const stepSection = useCallback(
+    (dir: 1 | -1) => {
+      const state = useDiveStore.getState();
+      if (!state.diveStarted || flightLockRef.current) return;
+      if (state.diveLogOpen || state.sourcesOpen || state.shortcutsOpen || state.selectedCreature) return;
+      const next = Math.max(0, Math.min(FILM_STOPS.length - 1, state.sectionIndex + dir));
+      if (next !== state.sectionIndex) {
+        flyToSection(next);
+      }
+    },
+    [flyToSection]
+  );
+
+  const handleNextStop = useCallback(() => {
+    stepSection(1);
+  }, [stepSection]);
+
   // Section-locked input controller: ONE wheel/swipe/key gesture = ONE section, locked during flight
   useEffect(() => {
     const isInteractiveScrollTarget = (target: EventTarget | null) => {
       if (!(target instanceof Element)) return false;
       return Boolean(target.closest('.ocean-scroll, input, textarea, select, [role="dialog"]'));
-    };
-
-    const stepSection = (dir: 1 | -1) => {
-      const state = useDiveStore.getState();
-      if (!state.diveStarted || flightLockRef.current) return;
-      if (state.diveLogOpen || state.sourcesOpen || state.selectedCreature) return;
-      const next = Math.max(0, Math.min(FILM_STOPS.length - 1, state.sectionIndex + dir));
-      if (next !== state.sectionIndex) {
-        flyToSection(next);
-      }
     };
 
     const onWheel = (e: WheelEvent) => {
@@ -281,12 +289,16 @@ export default function App() {
       } else if (e.key.toLowerCase() === 'h') {
         const curr = useDiveStore.getState().hudCollapsed;
         useDiveStore.getState().setHudCollapsed(!curr);
+      } else if (e.key === '?' || (e.key === '/' && e.shiftKey)) {
+        const curr = useDiveStore.getState().shortcutsOpen;
+        useDiveStore.getState().setShortcutsOpen(!curr);
       } else if (e.key === 'Escape') {
         cancelActiveScrollTween();
         const s = useDiveStore.getState();
         s.selectCreature(null);
         s.setDiveLogOpen(false);
         s.setSourcesOpen(false);
+        s.setShortcutsOpen(false);
       }
     };
 
@@ -300,7 +312,7 @@ export default function App() {
       window.removeEventListener('touchend', onTouchEnd);
       window.removeEventListener('keydown', onKeyDown);
     };
-  }, [cancelActiveScrollTween, flyToSection, handleBeginDescent]);
+  }, [cancelActiveScrollTween, handleBeginDescent, stepSection]);
 
   return (
     <main className="relative h-screen w-screen overflow-hidden bg-[#03263F] text-[#D9F2F7]">
@@ -360,7 +372,7 @@ export default function App() {
       <WarpTransition active={warping} durationMs={2500} onComplete={handleWarpComplete} />
 
       {/* Phase 4 Section-Locked Film Stop Choreography */}
-      <StopOverlay />
+      <StopOverlay onNextStop={handleNextStop} />
 
       {/* Phase 6: Species Reticles, Quiz Stops, Vent Slider & Pressure Hold */}
       <ZoneInteractions />
@@ -380,10 +392,11 @@ export default function App() {
         onJumpToDepth={handleJumpToDepth}
       />
 
-      {/* Interactive Field Note, Dive Log & Sources */}
+      {/* Interactive Field Note, Dive Log, Sources & Navigation Shortcuts Guide */}
       <FieldNoteCard />
       <DiveLog />
       <SourcesPanel />
+      <ShortcutsModal />
     </main>
   );
 }
